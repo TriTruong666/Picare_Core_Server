@@ -189,6 +189,57 @@ class MailService {
     return cachedTransporters.get(cacheKey);
   }
 
+  static evictTransporter(sender = "econtract", overrides = {}) {
+    const cacheKey = this.getTransporterCacheKey(sender, overrides);
+    const existing = cachedTransporters.get(cacheKey);
+    if (existing) {
+      cachedTransporters.delete(cacheKey);
+      if (typeof existing.close === "function") {
+        try {
+          existing.close();
+        } catch {
+          // ignore close errors on evicted pooled transport
+        }
+      }
+    }
+  }
+
+  static enqueueTask({
+    label = "mail",
+    run,
+    maxAttempts = MAIL_QUEUE_MAX_ATTEMPTS,
+    onFailure,
+  }) {
+    const jobId = crypto.randomUUID();
+    pendingMailJobs.push({
+      jobId,
+      label,
+      run,
+      maxAttempts: Math.max(1, Number(maxAttempts) || 1),
+      onFailure,
+    });
+    // Start draining asynchronously on next tick so callers return in <1ms without waiting for SMTP
+    setImmediate(scheduleDrainMailQueue);
+    return { queued: true, jobId };
+  }
+
+  static flushQueue() {
+    if (pendingMailJobs.length === 0 && activeMailJobs === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      queueDrainWaiters.push(resolve);
+    });
+  }
+
+  static getQueueStats() {
+    return {
+      pending: pendingMailJobs.length,
+      active: activeMailJobs,
+      concurrency: MAIL_QUEUE_CONCURRENCY,
+    };
+  }
+
   static async verifyConnection(sender = "econtract") {
     const transporter = this.getTransporter(sender);
     await transporter.verify();
@@ -230,31 +281,39 @@ class MailService {
     }
 
     const senderOverrides = { smtpUser, mailFrom, mailFromName };
-    const transporter = this.getTransporter(sender, senderOverrides);
     const senderConfig = getSenderConfig(sender, senderOverrides);
+    const mailOptions = {
+      from: `"${senderConfig.name}" <${senderConfig.from}>`,
+      to,
+      cc,
+      bcc,
+      subject,
+      text,
+      html,
+      attachments,
+      replyTo,
+    };
 
-    try {
-      const info = await transporter.sendMail({
-        from: `"${senderConfig.name}" <${senderConfig.from}>`,
-        to,
-        cc,
-        bcc,
-        subject,
-        text,
-        html,
-        attachments,
-        replyTo,
-      });
+    const attemptSend = async (isRetry = false) => {
+      const transporter = this.getTransporter(sender, senderOverrides);
+      try {
+        const info = await transporter.sendMail(mailOptions);
+        return {
+          messageId: info.messageId,
+          accepted: info.accepted || [],
+          rejected: info.rejected || [],
+          response: info.response || "",
+        };
+      } catch (error) {
+        if (!isRetry && isTransientSmtpError(error)) {
+          this.evictTransporter(sender, senderOverrides);
+          return attemptSend(true);
+        }
+        throw new BaseException(ErrorCodes.MAIL_SEND_FAILED(error.message));
+      }
+    };
 
-      return {
-        messageId: info.messageId,
-        accepted: info.accepted || [],
-        rejected: info.rejected || [],
-        response: info.response || "",
-      };
-    } catch (error) {
-      throw new BaseException(ErrorCodes.MAIL_SEND_FAILED(error.message));
-    }
+    return attemptSend(false);
   }
 
   static async sendEcontractTemplateMail({
@@ -310,6 +369,73 @@ class MailService {
     });
   }
 
+  static isOfficeMobileClient(clientApp) {
+    const normalized = String(clientApp || "")
+      .trim()
+      .toLowerCase();
+    return (
+      normalized === "office-mobile" || normalized === "picare-office-mobile"
+    );
+  }
+
+  static isOfficeClient(clientApp) {
+    const normalized = String(clientApp || "")
+      .trim()
+      .toLowerCase();
+    return (
+      this.isOfficeMobileClient(normalized) ||
+      normalized === "office" ||
+      normalized === "office-web" ||
+      normalized === "picare-office"
+    );
+  }
+
+  static getOfficeMobileAutofillDomain() {
+    return String(process.env.OFFICE_MOBILE_OTP_AUTOFILL_DOMAIN || "")
+      .trim()
+      .replace(/^@+/, "")
+      .replace(/^https?:\/\//i, "")
+      .replace(/\/.*$/, "");
+  }
+
+  static getOfficeMobileAppScheme() {
+    return (
+      String(process.env.OFFICE_MOBILE_APP_SCHEME || "picareoffice")
+        .trim()
+        .replace(/:\/\/.*$/, "") || "picareoffice"
+    );
+  }
+
+  static extractInvitationTokenFromUrl(actionUrl) {
+    const raw = String(actionUrl || "").trim();
+    const match = raw.match(/(?:[#?&]invitation=)([a-f0-9]{64})/i);
+    return match ? match[1].toLowerCase() : "";
+  }
+
+  static buildOfficeInvitationLinks(actionUrl) {
+    const webUrl = String(actionUrl || "").trim();
+    const token = this.extractInvitationTokenFromUrl(webUrl);
+    const scheme = this.getOfficeMobileAppScheme();
+
+    let mobileOpenUrl = webUrl;
+    let mobileAppDeepLink = `${scheme}://member/setup`;
+
+    if (token) {
+      mobileAppDeepLink = `${scheme}://member/setup?invitation=${token}`;
+      try {
+        const bridge = new URL(webUrl);
+        bridge.searchParams.set("openApp", "1");
+        // Keep invitation token in #fragment so it never appears in server access logs or Referer headers
+        bridge.hash = `invitation=${token}`;
+        mobileOpenUrl = bridge.toString();
+      } catch {
+        mobileOpenUrl = webUrl;
+      }
+    }
+
+    return { webUrl, mobileOpenUrl, mobileAppDeepLink, token };
+  }
+
   static buildOtpSecurityMail({
     subject,
     textTitle,
@@ -319,42 +445,63 @@ class MailService {
     expiresInMinutes,
     ipAddress,
     warningText,
+    brandName = "Picare Office",
+    autofillDomain = "",
   }) {
     const escape = this.escapeHtml;
     const safeCode = escape(code);
     const safeIpAddress = escape(ipAddress || "unknown");
     const safeExpiresInMinutes = escape(expiresInMinutes);
+    const safeBrandName = escape(brandName);
+    const cleanDomain = String(autofillDomain || "").trim();
+    const year = new Date().getFullYear();
 
-    const text = [
+    // AutoFill-first preheader and plain-text layout for iOS 17+ Mail & Android Keyboard 1-tap OTP fill
+    const preheaderText = `Mã xác thực của bạn là ${code} (Verification code: ${code}). Hiệu lực trong ${expiresInMinutes} phút.`;
+    const textParts = [
+      `Mã xác thực OTP (verification code): ${code}`,
       textTitle,
-      `Mã xác thực của bạn: ${code}`,
+      `Mã xác thực của bạn là ${code}. Nhập mã gồm 6 chữ số này trên ${brandName} để tiếp tục.`,
       `Thời gian hiệu lực: ${expiresInMinutes} phút`,
       `Địa chỉ IP yêu cầu: ${ipAddress || "unknown"}`,
       `Lưu ý: ${warningText}`,
-    ].join("\n\n");
+      `© ${year} ${brandName} — Email tự động, vui lòng không phản hồi.`,
+    ];
+    // Only append Apple domain-bound footer (@domain #code) when Associated Domains (AASA)
+    // is explicitly configured; otherwise iOS blocks autofill on unbound apps.
+    if (cleanDomain) {
+      textParts.push(`@${cleanDomain} #${code}`);
+    }
+    const text = textParts.join("\n\n");
 
+    // Flat minimalist monochrome editorial layout: single white canvas, crisp hairlines,
+    // no nested cards, no box-shadow, no excessive letter-spacing, no dot UI.
     const html = [
-      "<div style=\"background-color:#f8fafc;padding:40px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#334155;line-height:1.5\">",
-      '<div style="max-width:460px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:36px 32px;box-shadow:0 1px 3px rgba(0,0,0,0.04)">',
-      `<h1 style="margin:0 0 10px;font-size:20px;font-weight:600;color:#0f172a;letter-spacing:-0.2px">${escape(heading)}</h1>`,
-      `<p style="margin:0 0 24px;font-size:14px;color:#64748b;line-height:22px">${escape(intro)}</p>`,
-      `<div style="margin:0 0 24px;padding:16px 20px;text-align:center;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:32px;font-weight:700;letter-spacing:8px;color:#0f172a">${safeCode}</div>`,
-      '<table style="width:100%;border-collapse:collapse;margin-bottom:24px;font-size:13px">',
+      '<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
+      '<body style="margin:0;padding:0;background-color:#ffffff;color:#18181b">',
+      `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all">${escape(preheaderText)}</div>`,
+      "<div style=\"max-width:520px;margin:0 auto;padding:36px 24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#18181b;line-height:1.6\">",
+      `<div style="padding-bottom:16px;margin-bottom:28px;border-bottom:1px solid #e5e7eb;font-size:14px;font-weight:600;color:#111827">${safeBrandName}</div>`,
+      `<h1 style="margin:0 0 10px;font-size:21px;font-weight:600;line-height:1.35;color:#111827">${escape(heading)}</h1>`,
+      `<p style="margin:0 0 24px;font-size:14.5px;line-height:1.65;color:#52525b">${escape(intro)}</p>`,
+      '<div style="padding:22px 0;margin:0 0 24px;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb">',
+      '<div style="font-size:12.5px;color:#71717a;margin:0 0 8px">Mã xác thực (Verification code)</div>',
+      `<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:34px;font-weight:700;letter-spacing:1px;line-height:1.2;color:#111827;font-variant-numeric:tabular-nums;user-select:all;-webkit-user-select:all">${safeCode}</div>`,
+      "</div>",
+      '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 24px;font-size:13.5px">',
       "<tr>",
-      '<td style="padding:7px 0;color:#64748b">Thời gian hiệu lực</td>',
-      `<td style="padding:7px 0;text-align:right;font-weight:600;color:#0f172a">${safeExpiresInMinutes} phút</td>`,
+      '<td style="padding:6px 0;color:#71717a">Thời gian hiệu lực</td>',
+      `<td style="padding:6px 0;text-align:right;font-weight:600;color:#111827">${safeExpiresInMinutes} phút</td>`,
       "</tr>",
       "<tr>",
-      '<td style="padding:7px 0;color:#64748b;border-top:1px solid #f1f5f9">Địa chỉ IP</td>',
-      `<td style="padding:7px 0;text-align:right;font-weight:500;font-family:ui-monospace,SFMono-Regular,monospace;color:#0f172a;border-top:1px solid #f1f5f9">${safeIpAddress}</td>`,
+      '<td style="padding:6px 0;color:#71717a;border-top:1px solid #f4f4f5">Địa chỉ IP</td>',
+      `<td style="padding:6px 0;text-align:right;font-weight:500;font-family:ui-monospace,SFMono-Regular,monospace;color:#111827;border-top:1px solid #f4f4f5">${safeIpAddress}</td>`,
       "</tr>",
       "</table>",
-      '<div style="padding:12px 14px;background:#fefce8;border:1px solid #fef08a;border-radius:6px;font-size:12px;line-height:18px;color:#854d0e">',
-      `<strong>Lưu ý:</strong> ${escape(warningText)}`,
+      `<div style="padding-left:12px;border-left:2px solid #d4d4d8;font-size:12.5px;line-height:1.6;color:#71717a;margin:0 0 28px"><span style="font-weight:600;color:#3f3f46">Lưu ý:</span> ${escape(warningText)}</div>`,
+      `<div style="padding-top:18px;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.6;color:#a1a1aa">© ${year} ${safeBrandName} — Email tự động, vui lòng không phản hồi.</div>`,
       "</div>",
-      "</div>",
-      '<div style="text-align:center;margin-top:20px;font-size:12px;color:#94a3b8">© Picare • Email tự động, vui lòng không phản hồi</div>',
-      "</div>",
+      "</body></html>",
     ].join("");
 
     return { subject, text, html };
