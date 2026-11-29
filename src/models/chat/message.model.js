@@ -44,11 +44,20 @@ const Message = sequelize.define(
       defaultValue: "text",
       validate: {
         isIn: [
-          ["text", "image", "file", "system", "entity_card", "sticker", "mixed"],
+          [
+            "text",
+            "image",
+            "file",
+            "system",
+            "entity_card",
+            "sticker",
+            "call",
+            "mixed",
+          ],
         ],
       },
       comment:
-        "Loại tin nhắn: text, image, file, system, entity_card, sticker, mixed",
+        "Loại tin nhắn: text, image, file, system, entity_card, sticker, call, mixed",
     },
     content: {
       type: DataTypes.TEXT,
