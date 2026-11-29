@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("crypto");
 const nodemailer = require("nodemailer");
 const appConfig = require("../config/app.config");
 const ErrorCodes = require("../common/exceptions/error_codes");
@@ -9,6 +10,105 @@ const {
 } = require("../common/exceptions/BaseException");
 
 const cachedTransporters = new Map();
+const pendingMailJobs = [];
+let activeMailJobs = 0;
+const queueDrainWaiters = [];
+
+const MAIL_QUEUE_CONCURRENCY =
+  Number.parseInt(process.env.MAIL_QUEUE_CONCURRENCY || "5", 10) || 5;
+const MAIL_QUEUE_MAX_ATTEMPTS =
+  Number.parseInt(process.env.MAIL_QUEUE_MAX_ATTEMPTS || "3", 10) || 3;
+const MAIL_QUEUE_BASE_BACKOFF_MS =
+  Number.parseInt(process.env.MAIL_QUEUE_BASE_BACKOFF_MS || "500", 10) || 500;
+
+const TRANSIENT_SMTP_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ESOCKET",
+  "ECONNECTION",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+
+function isTransientSmtpError(error) {
+  if (!error) return false;
+  if (TRANSIENT_SMTP_ERROR_CODES.has(error.code)) return true;
+  if (typeof error.responseCode === "number" && error.responseCode >= 400 && error.responseCode < 500) {
+    return true;
+  }
+  return /socket close|connection closed|timed out|timeout|econnreset|epipe/i.test(
+    String(error.message || ""),
+  );
+}
+
+function isNonRetryableMailError(error) {
+  if (!error) return false;
+  if (error instanceof BadRequestException) return true;
+  if (error.errorCode === "ERR_MAIL_004") return true;
+  if (typeof error.responseCode === "number" && error.responseCode >= 500) {
+    return true;
+  }
+  return false;
+}
+
+function notifyDrainWaitersIfIdle() {
+  if (pendingMailJobs.length === 0 && activeMailJobs === 0) {
+    while (queueDrainWaiters.length > 0) {
+      const resolve = queueDrainWaiters.shift();
+      resolve();
+    }
+  }
+}
+
+function scheduleDrainMailQueue() {
+  while (activeMailJobs < MAIL_QUEUE_CONCURRENCY && pendingMailJobs.length > 0) {
+    const job = pendingMailJobs.shift();
+    activeMailJobs += 1;
+
+    Promise.resolve()
+      .then(() => runQueuedMailJob(job))
+      .finally(() => {
+        activeMailJobs -= 1;
+        scheduleDrainMailQueue();
+        notifyDrainWaitersIfIdle();
+      });
+  }
+}
+
+async function runQueuedMailJob(job) {
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= job.maxAttempts; attempt += 1) {
+    try {
+      await job.run();
+      return;
+    } catch (error) {
+      lastError = error;
+      const shouldRetry =
+        attempt < job.maxAttempts && !isNonRetryableMailError(error);
+      console.error(
+        `[MAIL-QUEUE] ${job.label} failed (attempt ${attempt}/${job.maxAttempts}):`,
+        error?.message || error,
+      );
+      if (!shouldRetry) break;
+      const backoffMs = MAIL_QUEUE_BASE_BACKOFF_MS * Math.pow(3, attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+
+  if (typeof job.onFailure === "function") {
+    try {
+      await job.onFailure(lastError);
+    } catch (hookError) {
+      console.error(
+        `[MAIL-QUEUE] ${job.label} onFailure hook error:`,
+        hookError?.message || hookError,
+      );
+    }
+  }
+}
 
 function getSenderConfig(sender, overrides = {}) {
   const configured = appConfig.mail.senders?.[sender] || {};
@@ -50,6 +150,20 @@ function buildTransporter(sender, overrides) {
     host,
     port,
     secure,
+    pool: true,
+    maxConnections:
+      Number.parseInt(process.env.SMTP_POOL_MAX_CONNECTIONS || "5", 10) || 5,
+    maxMessages:
+      Number.parseInt(process.env.SMTP_POOL_MAX_MESSAGES || "100", 10) || 100,
+    connectionTimeout:
+      Number.parseInt(process.env.SMTP_CONNECTION_TIMEOUT_MS || "10000", 10) ||
+      10000,
+    greetingTimeout:
+      Number.parseInt(process.env.SMTP_GREETING_TIMEOUT_MS || "10000", 10) ||
+      10000,
+    socketTimeout:
+      Number.parseInt(process.env.SMTP_SOCKET_TIMEOUT_MS || "20000", 10) ||
+      20000,
     auth: {
       user,
       pass,
@@ -61,9 +175,13 @@ function buildTransporter(sender, overrides) {
 }
 
 class MailService {
-  static getTransporter(sender = "econtract", overrides = {}) {
+  static getTransporterCacheKey(sender = "econtract", overrides = {}) {
     const senderConfig = getSenderConfig(sender, overrides);
-    const cacheKey = `${sender}:${senderConfig.user}`;
+    return `${sender}:${senderConfig.user}`;
+  }
+
+  static getTransporter(sender = "econtract", overrides = {}) {
+    const cacheKey = this.getTransporterCacheKey(sender, overrides);
     if (!cachedTransporters.has(cacheKey)) {
       cachedTransporters.set(cacheKey, buildTransporter(sender, overrides));
     }
