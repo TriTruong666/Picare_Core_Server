@@ -222,14 +222,27 @@ const startServer = async () => {
   }
 };
 
-process.on("SIGINT", async () => {
+async function shutdownServer() {
+  try {
+    require("./src/services/call.service").clearAllTimers();
+  } catch {
+    // ignore
+  }
+  try {
+    const MailService = require("./src/services/mail.service");
+    await Promise.race([
+      MailService.flushQueue(),
+      new Promise((resolve) => setTimeout(resolve, 4000)),
+    ]);
+    MailService.resetTransporter();
+  } catch {
+    // ignore
+  }
   await stopJobs();
   process.exit(0);
-});
+}
 
-process.on("SIGTERM", async () => {
-  await stopJobs();
-  process.exit(0);
-});
+process.on("SIGINT", shutdownServer);
+process.on("SIGTERM", shutdownServer);
 
 startServer();
