@@ -49,18 +49,26 @@ test("Office uses its own SMTP password and configured From header", async (t) =
   });
   assert.deepEqual(sent.accepted, ["member@example.com"]);
 });
-test("Office mail renders escaped content and uses the configured Office sender", async (t) => {
+test("Office mail renders escaped content, Web + Mobile links, flat UI, and uses the configured Office sender", async (t) => {
   t.mock.method(MailService, "sendMail", async (mail) => {
     assert.equal(mail.sender, "office");
     assert.equal(mail.mailFromName, undefined);
     assert.match(mail.html, /&lt;script&gt;/);
-    assert.doesNotMatch(mail.html, /<script>|<strong>|box-shadow/);
+    assert.doesNotMatch(mail.html, /<script>|<strong>|box-shadow|•/);
     assert.match(mail.text, /Kính gửi/);
     assert.match(mail.text, /Trân trọng,/);
     assert.match(mail.text, /03 ngày/);
     assert.match(mail.text, /email tự động/);
     assert.match(mail.text, /account@example.com/);
     assert.ok(mail.html.includes(request.actionUrl));
+    assert.ok(
+      mail.html.includes(
+        `https://office.example.com/member/setup?openApp=1#invitation=${"a".repeat(64)}`,
+      ),
+    );
+    assert.ok(
+      mail.text.includes(`picareoffice://member/setup?invitation=${"a".repeat(64)}`),
+    );
     return { accepted: [mail.to], rejected: [], messageId: "mail-office" };
   });
   await MailService.sendOfficeInvitationMail(request);
