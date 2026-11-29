@@ -42,9 +42,9 @@ const UserPushToken = sequelize.define(
       defaultValue: "expo",
       field: "token_type",
       validate: {
-        isIn: [["expo", "apns", "fcm"]],
+        isIn: [["expo", "apns", "apns_voip", "fcm"]],
       },
-      comment: "Loại token: expo | apns | fcm",
+      comment: "Loại token: expo | apns | apns_voip | fcm",
     },
     token: {
       type: DataTypes.STRING(512),
