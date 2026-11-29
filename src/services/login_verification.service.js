@@ -140,8 +140,11 @@ class LoginVerificationService {
     return `${localPart.slice(0, 1)}***@${domain}`;
   }
 
-  static async createChallenge({ user, ipAddress }) {
+  static async createChallenge({ user, ipAddress, clientApp = "" }) {
     this.assertConfigured();
+    const normalizedClientApp = String(clientApp || "")
+      .trim()
+      .toLowerCase();
 
     const cooldownKey = this.cooldownKey(user.userId);
     const acquired = await redis.set(
@@ -173,6 +176,7 @@ class LoginVerificationService {
         userId: user.userId,
         codeHash: this.hashCode(challengeId, code),
         ipAddress,
+        clientApp: normalizedClientApp,
         attempts: "0",
         resendCount: "0",
         lastSentAt: String(now),
@@ -181,16 +185,31 @@ class LoginVerificationService {
       .set(pointerKey, challengeId, "EX", this.config.ttlSeconds)
       .exec();
 
-    try {
-      await MailService.sendLoginVerificationMail({
-        to: user.email,
-        code,
-        expiresInMinutes: Math.ceil(this.config.ttlSeconds / 60),
-        ipAddress,
+    const mailPayload = {
+      to: user.email,
+      code,
+      expiresInMinutes: Math.ceil(this.config.ttlSeconds / 60),
+      ipAddress,
+      clientApp: normalizedClientApp,
+    };
+
+    const onMailPermanentFailure = async (error) => {
+      console.error(
+        "[AUTH-OTP] Background login verification email failed permanently:",
+        error?.message || error,
+      );
+      // Clear cooldown so user can immediately request a resend if SMTP failed
+      await redis.del(cooldownKey).catch(() => {});
+    };
+
+    if (typeof MailService.dispatchLoginVerificationMail === "function") {
+      MailService.dispatchLoginVerificationMail(mailPayload, {
+        onFailure: onMailPermanentFailure,
       });
-    } catch (error) {
-      await redis.del(challengeKey, pointerKey, cooldownKey);
-      throw error;
+    } else {
+      Promise.resolve(MailService.sendLoginVerificationMail(mailPayload)).catch(
+        onMailPermanentFailure,
+      );
     }
 
     return {
