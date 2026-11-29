@@ -145,7 +145,7 @@ class AuthService {
   /**
    * Login with password, then require an email OTP for an unknown IP.
    */
-  static async login({ email, password, ipAddress, device }) {
+  static async login({ email, password, ipAddress, device, clientApp }) {
     const normalizedEmail = String(email || "")
       .trim()
       .toLowerCase();
@@ -197,6 +197,7 @@ class AuthService {
     const challenge = await LoginVerificationService.createChallenge({
       user,
       ipAddress: normalizedIpAddress,
+      clientApp,
     });
 
     return {
@@ -222,10 +223,11 @@ class AuthService {
     });
   }
 
-  static async resendLoginCode({ challengeId, ipAddress }) {
+  static async resendLoginCode({ challengeId, ipAddress, clientApp }) {
     return LoginVerificationService.resendChallenge({
       challengeId,
       ipAddress: normalizeIpAddress(ipAddress),
+      clientApp,
       findUserById: (userId) => User.findOne({ where: { userId } }),
     });
   }
