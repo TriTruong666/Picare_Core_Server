@@ -417,7 +417,28 @@ class PushNotificationService {
       const directApnsTokens = [];
       const directFcmTokens = [];
 
+      // Skip remote OS push for any mobile platform where the recipient currently has an
+      // active foreground app Socket.IO session (prevents duplicate OS banner on top of
+      // Picare's custom in-app Dynamic Island / Obsidian UI, including stale Expo Go tokens).
+      let socketService = null;
+      try {
+        socketService = require("./socket.service");
+      } catch {
+        socketService = null;
+      }
+
       for (const row of tokens) {
+        if (
+          socketService &&
+          typeof socketService.getForegroundMobilePlatforms === "function"
+        ) {
+          const activePlatforms = socketService.getForegroundMobilePlatforms(
+            row.userId,
+          );
+          if (activePlatforms.has(row.platform)) {
+            continue;
+          }
+        }
         if (row.tokenType === "expo") {
           expoMessages.push({
             tokenId: row.id,
@@ -470,6 +491,109 @@ class PushNotificationService {
       }
     } catch (error) {
       console.error("[PUSH_DISPATCH_ERROR]:", error?.message || error);
+    }
+  }
+
+  /**
+   * High-priority remote push notification for Meeting Invites (`PICARE_MEETING_INVITE`)
+   * with instant "Tham gia ngay" action category on iOS & Android.
+   * Skips platforms where the recipient already has an active foreground Socket.IO session
+   * (foreground renders Picare's priority Dynamic Island / Obsidian banner immediately).
+   */
+  static async sendMeetingInvitePush({
+    targetUserIds = [],
+    meetingId,
+    meetingCode = "",
+    timeRange = "",
+    participantCount = 1,
+    inviterName = "Đồng nghiệp",
+    inviterAvatarUrl = null,
+    isDirectInvite = true,
+  }) {
+    try {
+      const cleanIds = [...new Set(targetUserIds.map(String).filter(Boolean))];
+      if (!meetingId || cleanIds.length === 0) return;
+
+      const tokens = await UserPushToken.findAll({
+        where: {
+          userId: { [Op.in]: cleanIds },
+          isActive: true,
+          tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
+        },
+        attributes: ["id", "userId", "platform", "tokenType", "token"],
+      });
+      if (tokens.length === 0) return;
+
+      let socketService = null;
+      try {
+        socketService = require("./socket.service");
+      } catch {
+        socketService = null;
+      }
+
+      const pushTitle = isDirectInvite
+        ? "Lời mời tham gia cuộc họp"
+        : "Cuộc họp mới đang diễn ra";
+      const metaParts = [];
+      if (meetingCode) metaParts.push(String(meetingCode));
+      if (timeRange) metaParts.push(String(timeRange));
+      const activeCount = Math.max(1, Number(participantCount || 1));
+      metaParts.push(`${activeCount} người`);
+      const pushBody = formatNotificationBody(metaParts.join(" - "));
+      const threadId = `picare:meeting:${meetingId}`;
+      const expoMessages = [];
+
+      for (const row of tokens) {
+        if (
+          socketService &&
+          typeof socketService.getForegroundMobilePlatforms === "function"
+        ) {
+          const activePlatforms = socketService.getForegroundMobilePlatforms(
+            row.userId,
+          );
+          if (activePlatforms.has(row.platform)) {
+            continue;
+          }
+        }
+
+        if (row.tokenType === "expo") {
+          expoMessages.push({
+            tokenId: row.id,
+            payload: {
+              to: row.token,
+              title: pushTitle,
+              body: pushBody,
+              sound:
+                row.platform === "ios"
+                  ? "chat_notification_sound_mobile.wav"
+                  : "default",
+              channelId: "picare_meeting_invites_v1",
+              categoryId: "PICARE_MEETING_INVITE",
+              priority: "high",
+              interruptionLevel: "time-sensitive",
+              mutableContent: true,
+              data: {
+                domain: "meeting",
+                type: "MEETING_INVITED",
+                priority: "urgent",
+                meetingId: String(meetingId),
+                meetingCode: String(meetingCode || ""),
+                timeRange: String(timeRange || ""),
+                participantCount: String(activeCount),
+                inviterName: String(inviterName || ""),
+                inviterAvatarUrl: inviterAvatarUrl ? String(inviterAvatarUrl) : "",
+                threadId,
+              },
+            },
+          });
+        }
+      }
+
+      if (expoMessages.length > 0) {
+        await this.sendExpoPushBatch(expoMessages);
+      }
+    } catch (error) {
+      console.error("[MEETING_PUSH_DISPATCH_ERROR]:", error?.message || error);
     }
   }
 
