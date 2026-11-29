@@ -197,7 +197,9 @@ class PushNotificationService {
     }
 
     const where = { userId };
-    if (cleanToken) {
+    if (cleanToken && cleanDeviceId) {
+      where[Op.or] = [{ token: cleanToken }, { deviceId: cleanDeviceId }];
+    } else if (cleanToken) {
       where.token = cleanToken;
     } else if (cleanDeviceId) {
       where.deviceId = cleanDeviceId;
@@ -219,6 +221,154 @@ class PushNotificationService {
       where: { userId, isActive: true },
       order: [["lastSeenAt", "DESC"]],
     });
+  }
+
+  /**
+   * Liệt kê danh sách token đủ điều kiện đánh thức cuộc gọi đến (iOS `apns_voip` + Android `fcm` / `expo`).
+   * Phục vụ tầng VoIP Push (APNs VoIP HTTP/2 + FCM high-priority data message) ở Mốc 3.
+   */
+  static async listUserVoipTokens(userIds = []) {
+    const cleanIds = Array.from(
+      new Set((userIds || []).map((id) => String(id || "").trim()).filter(Boolean)),
+    );
+    if (cleanIds.length === 0) return [];
+    return UserPushToken.findAll({
+      where: {
+        userId: { [Op.in]: cleanIds },
+        isActive: true,
+        [Op.or]: [
+          { platform: "ios", tokenType: "apns_voip" },
+          { platform: "android", tokenType: { [Op.in]: ["fcm", "expo"] } },
+        ],
+      },
+      attributes: ["id", "userId", "deviceId", "platform", "tokenType", "token", "appBundleId"],
+      order: [["lastSeenAt", "DESC"]],
+    });
+  }
+
+  /**
+   * Bắn Remote Push đánh thức cuộc gọi đến (khi app bị tắt / khóa màn hình):
+   * - iOS: APNs HTTP/2 PushKit VoIP (`tokenType: "apns_voip"`, `apns-push-type: voip`)
+   * - Android: FCM HTTP v1 high-priority data message (`tokenType: "fcm"`) hoặc Expo Push fallback (`tokenType: "expo"`)
+   */
+  static async sendIncomingCallPush({
+    callId,
+    conversationId,
+    mediaType = "audio",
+    scope = "private",
+    callerId,
+    callerName,
+    callerAvatarUrl = null,
+    calleeIds = [],
+  }) {
+    try {
+      const targetUserIds = Array.from(
+        new Set(
+          (calleeIds || [])
+            .map((id) => String(id || "").trim())
+            .filter((id) => id && id !== String(callerId || "")),
+        ),
+      );
+      if (!callId || targetUserIds.length === 0) {
+        return { apns: 0, fcm: 0, expo: 0 };
+      }
+
+      const tokens = await this.listUserVoipTokens(targetUserIds);
+      if (tokens.length === 0) {
+        return { apns: 0, fcm: 0, expo: 0 };
+      }
+
+      const apnsVoipRows = [];
+      const fcmRows = [];
+      const androidFcmDeviceKeys = new Set();
+
+      for (const row of tokens) {
+        if (row.platform === "ios" && row.tokenType === "apns_voip") {
+          apnsVoipRows.push(row);
+        } else if (row.platform === "android" && row.tokenType === "fcm") {
+          fcmRows.push(row);
+          androidFcmDeviceKeys.add(`${row.userId}:${row.deviceId}`);
+        }
+      }
+
+      const isVideo = mediaType === "video";
+      const safeCallerName = String(callerName || "").trim() || "Đồng nghiệp Picare";
+
+      // Fallback Android Expo push only for devices that do not already have a direct FCM token
+      const androidExpoEntries = [];
+      for (const row of tokens) {
+        if (row.platform === "android" && row.tokenType === "expo") {
+          const deviceKey = `${row.userId}:${row.deviceId}`;
+          if (androidFcmDeviceKeys.has(deviceKey)) continue;
+          androidExpoEntries.push({
+            tokenId: row.id,
+            payload: {
+              to: row.token,
+              title: safeCallerName,
+              body: isVideo
+                ? "Cuộc gọi video đến • Picare Office"
+                : "Cuộc gọi thoại đến • Picare Office",
+              sound: "default",
+              channelId: "picare_calls_incoming_v1",
+              categoryId: "PICARE_INCOMING_CALL",
+              priority: "high",
+              ttl: 35,
+              data: {
+                domain: "call",
+                type: "incoming_call",
+                callId: String(callId),
+                conversationId: String(conversationId || ""),
+                callerId: String(callerId || ""),
+                callerName: safeCallerName,
+                callerAvatarUrl: callerAvatarUrl || "",
+                mediaType: isVideo ? "video" : "audio",
+                hasVideo: isVideo ? "1" : "0",
+                scope: scope === "group" ? "group" : "private",
+              },
+            },
+          });
+        }
+      }
+
+      const callInfo = {
+        callId,
+        conversationId,
+        mediaType: isVideo ? "video" : "audio",
+        scope,
+        callerId,
+        callerName: safeCallerName,
+        callerAvatarUrl,
+      };
+
+      const [apnsRes, fcmRes] = await Promise.all([
+        VoipPushService.sendApnsVoipBatch(apnsVoipRows, callInfo),
+        VoipPushService.sendFcmCallBatch(fcmRows, callInfo),
+      ]);
+
+      if (androidExpoEntries.length > 0) {
+        await this.sendExpoPushBatch(androidExpoEntries);
+      }
+
+      const invalidIds = [
+        ...(apnsRes.invalidTokenIds || []),
+        ...(fcmRes.invalidTokenIds || []),
+      ];
+      if (invalidIds.length > 0) {
+        await UserPushToken.update(
+          { isActive: false },
+          { where: { id: { [Op.in]: invalidIds } } },
+        );
+      }
+
+      return {
+        apns: apnsRes.sent || 0,
+        fcm: fcmRes.sent || 0,
+        expo: androidExpoEntries.length,
+      };
+    } catch (error) {
+      console.error("[VOIP_PUSH_DISPATCH_ERROR]:", error?.message || error);
+      return { apns: 0, fcm: 0, expo: 0 };
+    }
   }
 
   /**
@@ -246,6 +396,7 @@ class PushNotificationService {
         where: {
           userId: { [Op.in]: recipientUserIds },
           isActive: true,
+          tokenType: { [Op.ne]: "apns_voip" },
         },
         attributes: ["id", "userId", "platform", "tokenType", "token"],
       });
