@@ -421,6 +421,62 @@ const ErrorCodes = {
     statusCode: 500,
   },
 
+  CALL_NOT_FOUND: {
+    code: "ERR_CALL_001",
+    message: "Không tìm thấy cuộc gọi hoặc cuộc gọi đã kết thúc",
+    statusCode: 404,
+  },
+  CALL_NOT_CONVERSATION_MEMBER: {
+    code: "ERR_CALL_002",
+    message: "Bạn không thuộc cuộc hội thoại này để thực hiện cuộc gọi",
+    statusCode: 403,
+  },
+  CALL_UNSUPPORTED_CONVERSATION: {
+    code: "ERR_CALL_003",
+    message: "Không thể thực hiện cuộc gọi trong không gian cá nhân hoặc phòng thiếu thành viên",
+    statusCode: 400,
+  },
+  CALL_CALLER_BUSY: {
+    code: "ERR_CALL_004",
+    message: "Bạn đang trong một cuộc gọi khác",
+    statusCode: 409,
+  },
+  CALL_CALLEE_BUSY: {
+    code: "ERR_CALL_005",
+    message: "Người nhận hiện đang bận trong một cuộc gọi khác",
+    statusCode: 409,
+  },
+  CALL_CONVERSATION_ACTIVE: {
+    code: "ERR_CALL_006",
+    message: "Cuộc hội thoại đang có cuộc gọi diễn ra",
+    statusCode: 409,
+  },
+  CALL_ALREADY_ENDED: {
+    code: "ERR_CALL_007",
+    message: "Cuộc gọi đã kết thúc",
+    statusCode: 410,
+  },
+  CALL_NOT_PARTICIPANT: {
+    code: "ERR_CALL_008",
+    message: "Bạn không nằm trong danh sách thành viên cuộc gọi này",
+    statusCode: 403,
+  },
+  CALL_INVALID_STATE: {
+    code: "ERR_CALL_009",
+    message: "Trạng thái cuộc gọi không hợp lệ cho thao tác này",
+    statusCode: 409,
+  },
+  CALL_MAX_PARTICIPANTS_REACHED: (limit) => ({
+    code: "ERR_CALL_010",
+    message: `Cuộc gọi nhóm chỉ hỗ trợ tối đa ${limit} người tham gia cùng lúc`,
+    statusCode: 400,
+  }),
+  CALL_INVALID_MEDIA_TYPE: {
+    code: "ERR_CALL_011",
+    message: "Loại cuộc gọi chỉ hỗ trợ 'audio' hoặc 'video'",
+    statusCode: 400,
+  },
+
   MAIL_SMTP_CONFIG_MISSING: (fields) => ({
     code: "ERR_MAIL_001",
     message: `Thiếu cấu hình SMTP: ${fields.join(", ")}`,
