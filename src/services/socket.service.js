@@ -3,6 +3,7 @@ const { Server } = require("socket.io");
 const JWTService = require("./jwt.service");
 const config = require("../config/app.config");
 const { subscribeToUserEvents } = require("./storage_worker_events.service");
+const { subscribeToMeetingEvents } = require("./meeting_event_bridge.service");
 const ConversationMember = require("../models/chat/conversation_member.model");
 const {
   resolveDbConversationId,
@@ -16,6 +17,7 @@ class SocketService {
   constructor() {
     this.io = null;
     this.connectedUsers = new Map(); // userId -> Set of socketIds
+    this.mobileForegroundSockets = new Map(); // userId -> Map<socketId, { platform, state }>
     this.membershipVerifier = null;
   }
 
@@ -103,6 +105,7 @@ class SocketService {
     });
 
     subscribeToUserEvents(this);
+    subscribeToMeetingEvents(this);
 
     console.log("[SOCKET]: Socket.io đã được khởi tạo.");
     return this.io;
@@ -121,6 +124,36 @@ class SocketService {
       this.connectedUsers.set(userId, new Set());
     }
     this.connectedUsers.get(userId).add(socket.id);
+
+    // Track mobile foreground presence (`ios` / `android`) so remote push notifications
+    // do not duplicate our custom in-app notification UI while the mobile app is active.
+    const handshakeAuth = socket.handshake?.auth || {};
+    const initialPlatform = String(handshakeAuth.platform || "")
+      .toLowerCase()
+      .trim();
+    const isMobileClient =
+      handshakeAuth.clientType === "mobile" ||
+      initialPlatform === "ios" ||
+      initialPlatform === "android";
+    if (isMobileClient && (initialPlatform === "ios" || initialPlatform === "android")) {
+      const initialState =
+        String(handshakeAuth.appState || "active").toLowerCase() === "background"
+          ? "background"
+          : "active";
+      this._setMobileSocketState(userId, socket.id, initialPlatform, initialState);
+    }
+
+    socket.on("app_state", (payload = {}) => {
+      const platform = String(payload?.platform || initialPlatform || "")
+        .toLowerCase()
+        .trim();
+      if (platform !== "ios" && platform !== "android") return;
+      const nextState =
+        String(payload?.state || "").toLowerCase() === "active"
+          ? "active"
+          : "background";
+      this._setMobileSocketState(userId, socket.id, platform, nextState);
+    });
 
     // Join room cá nhân của user
     socket.join(`user:${userId}`);
@@ -164,6 +197,7 @@ class SocketService {
           wentOffline = true;
         }
       }
+      this._removeMobileSocketState(userId, socket.id);
       if (wentOffline) {
         try {
           const CallService = require("./call.service");
@@ -456,6 +490,44 @@ class SocketService {
     }
 
     return socketIds.length;
+  }
+
+  _setMobileSocketState(userId, socketId, platform, state) {
+    if (!userId || !socketId) return;
+    let map = this.mobileForegroundSockets.get(userId);
+    if (!map) {
+      map = new Map();
+      this.mobileForegroundSockets.set(userId, map);
+    }
+    map.set(socketId, { platform, state });
+  }
+
+  _removeMobileSocketState(userId, socketId) {
+    const map = this.mobileForegroundSockets.get(userId);
+    if (!map) return;
+    map.delete(socketId);
+    if (map.size === 0) {
+      this.mobileForegroundSockets.delete(userId);
+    }
+  }
+
+  /**
+   * Returns the set of mobile platforms (`"ios"` | `"android"`) where `userId` currently
+   * has an actively connected foreground app session receiving real-time Socket.IO events.
+   * @param {string} userId
+   * @returns {Set<string>}
+   */
+  getForegroundMobilePlatforms(userId) {
+    const result = new Set();
+    if (!userId) return result;
+    const map = this.mobileForegroundSockets.get(userId);
+    if (!map) return result;
+    for (const entry of map.values()) {
+      if (entry && entry.state === "active" && entry.platform) {
+        result.add(entry.platform);
+      }
+    }
+    return result;
   }
 
   /**
