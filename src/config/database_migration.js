@@ -241,6 +241,32 @@ async function runDatabaseMigrations(customSequelize = sequelize) {
       CREATE INDEX IF NOT EXISTS idx_user_push_tokens_user_device ON user_push_tokens (user_id, device_id);
     `);
 
+    // 7. Create 'call_sessions' table for Native Voice / Video Call audit & history
+    await customSequelize.query(`
+      CREATE TABLE IF NOT EXISTS call_sessions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        conversation_id UUID NOT NULL,
+        room_name VARCHAR(128) NOT NULL,
+        call_type VARCHAR(16) NOT NULL DEFAULT 'audio',
+        scope VARCHAR(16) NOT NULL DEFAULT 'private',
+        initiator_id UUID NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'ringing',
+        end_reason VARCHAR(32),
+        participant_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        joined_participant_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        started_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        answered_at TIMESTAMP WITH TIME ZONE,
+        ended_at TIMESTAMP WITH TIME ZONE,
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        metadata JSONB,
+        "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_call_sessions_conv_started ON call_sessions (conversation_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_call_sessions_initiator ON call_sessions (initiator_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_call_sessions_status ON call_sessions (status);
+    `);
+
     console.log("[MIGRATION]: Database migrations completed successfully.");
   } catch (error) {
     console.error(
