@@ -24,8 +24,8 @@ const registerPushTokenSchema = [
     .withMessage("platform phải là 'ios' hoặc 'android'"),
   body("tokenType")
     .optional()
-    .isIn(["expo", "apns", "fcm"])
-    .withMessage("tokenType phải là 'expo', 'apns' hoặc 'fcm'"),
+    .isIn(["expo", "apns", "apns_voip", "fcm"])
+    .withMessage("tokenType phải là 'expo', 'apns', 'apns_voip' hoặc 'fcm'"),
   body("appBundleId")
     .optional()
     .isString()
