@@ -2,6 +2,7 @@
 
 const { Op } = require("sequelize");
 const UserPushToken = require("../models/user_push_token.model");
+const VoipPushService = require("./voip_push.service");
 const { toPublicConversationId } = require("../common/chat_constants");
 
 const EXPO_PUSH_ENDPOINT = "https://exp.host/--/api/v2/push/send";
@@ -71,6 +72,14 @@ function buildChatPushPreview(message, conversation) {
   if (message.type === "sticker" || message.metadata?.sticker) {
     return "Đã gửi một nhãn dán";
   }
+  if (message.type === "call" || message.metadata?.callLog) {
+    const cl = message.metadata?.callLog || {};
+    const isVideo = cl.mediaType === "video";
+    if (cl.status === "missed") {
+      return isVideo ? "Cuộc gọi video nhỡ" : "Cuộc gọi nhỡ";
+    }
+    return isVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
+  }
   if (message.type === "voice" || message.metadata?.voice) {
     return "Đã gửi tin nhắn thoại";
   }
@@ -102,7 +111,7 @@ function buildChatPushPreview(message, conversation) {
 }
 
 function detectTokenType(token, providedType) {
-  if (providedType && ["expo", "apns", "fcm"].includes(providedType)) {
+  if (providedType && ["expo", "apns", "apns_voip", "fcm"].includes(providedType)) {
     return providedType;
   }
   if (
