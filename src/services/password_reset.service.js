@@ -150,8 +150,12 @@ class PasswordResetService {
   /**
    * Step 1: Request a 6-digit OTP to reset password for a registered email.
    */
-  static async requestReset({ email, ipAddress }) {
+  static async requestReset({ email, ipAddress, clientApp = "" }) {
     this.assertConfigured();
+
+    const normalizedClientApp = String(clientApp || "")
+      .trim()
+      .toLowerCase();
 
     const normalizedEmail = String(email || "")
       .trim()
@@ -202,6 +206,7 @@ class PasswordResetService {
       .hset(challengeKey, {
         userId: user.userId,
         codeHash: this.hashCode(challengeId, code),
+        clientApp: normalizedClientApp,
         attempts: "0",
         resendCount: "0",
         lastSentAt: String(now),
@@ -210,16 +215,30 @@ class PasswordResetService {
       .set(pointerKey, challengeId, "EX", this.config.ttlSeconds)
       .exec();
 
-    try {
-      await MailService.sendPasswordResetMail({
-        to: user.email,
-        code,
-        expiresInMinutes: Math.ceil(this.config.ttlSeconds / 60),
-        ipAddress: normalizedIpAddress,
+    const mailPayload = {
+      to: user.email,
+      code,
+      expiresInMinutes: Math.ceil(this.config.ttlSeconds / 60),
+      ipAddress: normalizedIpAddress,
+      clientApp: normalizedClientApp,
+    };
+
+    const onMailPermanentFailure = async (error) => {
+      console.error(
+        "[AUTH-OTP] Background password reset email failed permanently:",
+        error?.message || error,
+      );
+      await redis.del(cooldownKey).catch(() => {});
+    };
+
+    if (typeof MailService.dispatchPasswordResetMail === "function") {
+      MailService.dispatchPasswordResetMail(mailPayload, {
+        onFailure: onMailPermanentFailure,
       });
-    } catch (error) {
-      await redis.del(challengeKey, pointerKey, cooldownKey);
-      throw error;
+    } else {
+      Promise.resolve(MailService.sendPasswordResetMail(mailPayload)).catch(
+        onMailPermanentFailure,
+      );
     }
 
     return {
