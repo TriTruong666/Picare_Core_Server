@@ -512,17 +512,26 @@ class MailService {
     code,
     expiresInMinutes,
     ipAddress,
+    clientApp = "",
   }) {
+    const isOffice = this.isOfficeClient(clientApp);
+    const brandName = isOffice ? "Picare Office" : "Picare";
     const mail = this.buildOtpSecurityMail({
-      subject: "Mã xác thực đăng nhập Picare Client",
-      textTitle: "Xác thực đăng nhập Picare",
-      heading: "Xác thực đăng nhập",
-      intro: "Sử dụng mã OTP dưới đây để hoàn tất đăng nhập vào hệ thống Picare:",
+      subject: `${code} là mã xác thực đăng nhập ${brandName}`,
+      textTitle: `${brandName} — Xác thực đăng nhập`,
+      heading: `Xác thực đăng nhập ${brandName}`,
+      intro: isOffice
+        ? "Sử dụng mã xác thực gồm 6 chữ số dưới đây để hoàn tất đăng nhập vào Picare Office:"
+        : "Sử dụng mã xác thực gồm 6 chữ số dưới đây để hoàn tất đăng nhập vào hệ thống Picare:",
       code,
       expiresInMinutes,
       ipAddress,
       warningText:
         "Không chia sẻ mã này với bất kỳ ai. Nếu bạn không thực hiện đăng nhập, hãy đổi mật khẩu ngay để bảo vệ tài khoản.",
+      brandName,
+      autofillDomain: this.isOfficeMobileClient(clientApp)
+        ? this.getOfficeMobileAutofillDomain()
+        : "",
     });
 
     return this.sendMail({
@@ -532,22 +541,40 @@ class MailService {
     });
   }
 
+  static dispatchLoginVerificationMail(payload, options = {}) {
+    return this.enqueueTask({
+      label: `login-otp:${payload?.to || "unknown"}`,
+      run: () => this.sendLoginVerificationMail(payload),
+      onFailure: options.onFailure,
+      maxAttempts: options.maxAttempts,
+    });
+  }
+
   static async sendPasswordResetMail({
     to,
     code,
     expiresInMinutes,
     ipAddress,
+    clientApp = "",
   }) {
+    const isOffice = this.isOfficeClient(clientApp);
+    const brandName = isOffice ? "Picare Office" : "Picare";
     const mail = this.buildOtpSecurityMail({
-      subject: "Mã OTP khôi phục mật khẩu Picare",
-      textTitle: "Khôi phục mật khẩu Picare",
-      heading: "Khôi phục mật khẩu",
-      intro: "Sử dụng mã OTP gồm 6 chữ số dưới đây để xác thực yêu cầu đặt lại mật khẩu:",
+      subject: `${code} là mã xác thực đổi mật khẩu ${brandName}`,
+      textTitle: `${brandName} — Xác thực đổi mật khẩu`,
+      heading: `Xác thực đổi mật khẩu ${brandName}`,
+      intro: isOffice
+        ? "Sử dụng mã xác thực gồm 6 chữ số dưới đây để xác nhận yêu cầu thay đổi hoặc khôi phục mật khẩu trên Picare Office:"
+        : "Sử dụng mã xác thực gồm 6 chữ số dưới đây để xác nhận yêu cầu thay đổi hoặc khôi phục mật khẩu tài khoản Picare:",
       code,
       expiresInMinutes,
       ipAddress,
       warningText:
-        "Không chia sẻ mã này với bất kỳ ai. Nếu bạn không yêu cầu đặt lại mật khẩu, hãy bỏ qua email này.",
+        "Không chia sẻ mã này với bất kỳ ai. Nếu bạn không yêu cầu thay đổi mật khẩu, hãy bỏ qua email này.",
+      brandName,
+      autofillDomain: this.isOfficeMobileClient(clientApp)
+        ? this.getOfficeMobileAutofillDomain()
+        : "",
     });
 
     return this.sendMail({
@@ -555,6 +582,19 @@ class MailService {
       ...mail,
       sender: "auth",
     });
+  }
+
+  static dispatchPasswordResetMail(payload, options = {}) {
+    return this.enqueueTask({
+      label: `password-otp:${payload?.to || "unknown"}`,
+      run: () => this.sendPasswordResetMail(payload),
+      onFailure: options.onFailure,
+      maxAttempts: options.maxAttempts,
+    });
+  }
+
+  static async sendPasswordChangeVerificationMail(payload) {
+    return this.sendPasswordResetMail(payload);
   }
 
   static async sendOrderReturnSigningMail({
@@ -608,32 +648,85 @@ class MailService {
     );
   }
 
-  static async sendOfficeInvitationMail({ to, recipientName, companyName, accountEmail, actionUrl, expiresAt }) {
+  static async sendOfficeInvitationMail({
+    to,
+    recipientName,
+    companyName,
+    accountEmail,
+    actionUrl,
+    expiresAt,
+  }) {
     const escape = this.escapeHtml;
     const expires = new Intl.DateTimeFormat("vi-VN", {
-      timeZone: "Asia/Ho_Chi_Minh", dateStyle: "long", timeStyle: "short",
+      timeZone: "Asia/Ho_Chi_Minh",
+      dateStyle: "long",
+      timeStyle: "short",
     }).format(new Date(expiresAt));
+    const { webUrl, mobileOpenUrl, mobileAppDeepLink } =
+      this.buildOfficeInvitationLinks(actionUrl);
     const subject = "Lời mời tham gia Picare Office";
-    const paragraphs = [
+    const year = new Date().getFullYear();
+    const preheader = `${companyName} mời Anh/Chị thiết lập tài khoản và tham gia Picare Office trên ứng dụng di động hoặc trình duyệt Web.`;
+    const footer = `© ${year} Picare Office — Bảo lưu mọi quyền. Đây là email tự động, vui lòng không trả lời email này.`;
+
+    // Flat minimalist editorial layout: single white column, hairline rules,
+    // no nested cards, no box-shadow, no wide letter-spacing, no dot UI, no <strong>.
+    const html = [
+      '<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
+      '<body style="margin:0;padding:0;background-color:#ffffff;color:#18181b">',
+      `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all">${escape(preheader)}</div>`,
+      "<div style=\"max-width:560px;margin:0 auto;padding:36px 24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14.5px;line-height:1.68;color:#3f3f46\">",
+      '<div style="padding-bottom:16px;margin-bottom:28px;border-bottom:1px solid #e5e7eb;font-size:14px;font-weight:600;color:#111827">Picare Office</div>',
+      `<h1 style="margin:0 0 18px;font-size:22px;font-weight:600;line-height:1.35;color:#111827">${subject}</h1>`,
+      `<p style="margin:0 0 14px">Kính gửi Anh/Chị <span style="font-weight:600;color:#111827">${escape(recipientName)}</span>,</p>`,
+      `<p style="margin:0 0 14px"><span style="font-weight:600;color:#111827">${escape(companyName)}</span> trân trọng mời Anh/Chị tham gia hệ thống Picare Office để sử dụng các tiện ích và phối hợp công việc trong đơn vị.</p>`,
+      `<p style="margin:0 0 22px">Lời mời này được cấp riêng cho tài khoản <span style="font-weight:600;color:#111827">${escape(accountEmail)}</span>. Vui lòng mở bằng ứng dụng Picare Office trên điện thoại hoặc trình duyệt Web, đăng nhập đúng tài khoản trên và hoàn tất thiết lập hồ sơ một lần duy nhất.</p>`,
+      '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 26px;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb;font-size:13.5px">',
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;width:36%">Đơn vị</td>',
+      `<td style="padding:10px 0;text-align:right;font-weight:600;color:#111827">${escape(companyName)}</td>`,
+      "</tr>",
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Tài khoản đăng nhập</td>',
+      `<td style="padding:10px 0;text-align:right;font-weight:600;color:#111827;border-top:1px solid #f4f4f5">${escape(accountEmail)}</td>`,
+      "</tr>",
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Thời hạn hiệu lực</td>',
+      `<td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">03 ngày (đến ${escape(expires)})</td>`,
+      "</tr>",
+      "</table>",
+      '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 22px">',
+      "<tr>",
+      '<td style="padding:0 0 10px">',
+      `<a href="${escape(mobileOpenUrl)}" style="display:block;width:100%;box-sizing:border-box;padding:13px 20px;background-color:#141416;color:#ffffff;text-decoration:none;text-align:center;font-size:14.5px;font-weight:600;border-radius:10px">Mở trên ứng dụng Picare Office</a>`,
+      "</td>",
+      "</tr>",
+      "<tr>",
+      '<td style="padding:0">',
+      `<a href="${escape(webUrl)}" style="display:block;width:100%;box-sizing:border-box;padding:12px 20px;background-color:#ffffff;color:#141416;text-decoration:none;text-align:center;font-size:14.5px;font-weight:600;border:1px solid #d4d4d8;border-radius:10px">Thiết lập trên trình duyệt Web</a>`,
+      "</td>",
+      "</tr>",
+      "</table>",
+      `<p style="margin:0 0 14px;font-size:13px;line-height:1.65;color:#71717a">Liên kết có hiệu lực trong 03 ngày, đến ${escape(expires)} (giờ Việt Nam). Sau thời điểm này, Anh/Chị vui lòng liên hệ người quản lý để được gửi lại lời mời.</p>`,
+      '<div style="padding-left:12px;border-left:2px solid #d4d4d8;font-size:12.5px;line-height:1.6;color:#71717a;margin:0 0 24px">Để bảo mật tài khoản, vui lòng không chia sẻ hoặc chuyển tiếp liên kết này. Nếu Anh/Chị không phải người nhận dự kiến, vui lòng bỏ qua email và thông báo cho người quản lý của đơn vị.</div>',
+      '<p style="margin:0 0 24px;color:#18181b">Trân trọng,<br><span style="font-weight:600;color:#111827">Picare Office</span></p>',
+      `<div style="padding-top:18px;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.6;color:#a1a1aa">${escape(footer)}</div>`,
+      "</div></body></html>",
+    ].join("");
+
+    const text = [
       `Kính gửi Anh/Chị ${recipientName},`,
       `${companyName} trân trọng mời Anh/Chị tham gia hệ thống Picare Office để sử dụng các tiện ích và phối hợp công việc trong đơn vị.`,
-      `Lời mời này được cấp riêng cho tài khoản ${accountEmail}. Vui lòng đăng nhập bằng đúng tài khoản này, kiểm tra thông tin hồ sơ, cập nhật thông tin cá nhân nếu cần và nhấn “Tham gia Picare Office” để hoàn tất. Việc thiết lập chỉ cần thực hiện một lần.`,
+      `Lời mời này được cấp riêng cho tài khoản ${accountEmail}. Vui lòng đăng nhập bằng đúng tài khoản này và hoàn tất thiết lập hồ sơ một lần duy nhất.`,
+      `Mở trên ứng dụng Picare Office: ${mobileOpenUrl}`,
+      `Liên kết trực tiếp ứng dụng di động: ${mobileAppDeepLink}`,
+      `Thiết lập trên trình duyệt Web: ${webUrl}`,
       `Liên kết có hiệu lực trong 03 ngày, đến ${expires} (giờ Việt Nam). Sau thời điểm này, Anh/Chị vui lòng liên hệ người quản lý để được gửi lại lời mời.`,
       "Để bảo mật tài khoản, vui lòng không chia sẻ hoặc chuyển tiếp liên kết này. Nếu Anh/Chị không phải người nhận dự kiến, vui lòng bỏ qua email và thông báo cho người quản lý của đơn vị.",
-    ];
-    const footer = `© ${new Date().getFullYear()} Picare Office. Bảo lưu mọi quyền. Đây là email tự động; vui lòng không trả lời email này.`;
-    const html = [
-      '<!doctype html><html lang="vi"><head><meta charset="utf-8"></head><body style="margin:0;background:#fff">',
-      '<div style="max-width:640px;margin:0 auto;padding:32px 24px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.75;color:#374151">',
-      `<h1 style="margin:0 0 24px;font-size:18px;font-weight:500;color:#111827">${subject}</h1>`,
-      ...paragraphs.slice(0, 3).map((line) => `<p style="margin:0 0 16px">${escape(line)}</p>`),
-      `<p style="margin:24px 0"><a href="${escape(actionUrl)}" style="color:#2563eb;text-decoration:underline">Thiết lập tài khoản và tham gia Picare Office</a></p>`,
-      ...paragraphs.slice(3).map((line) => `<p style="margin:0 0 16px">${escape(line)}</p>`),
-      '<p style="margin:24px 0">Trân trọng,<br>Picare Office</p>',
-      `<p style="margin:28px 0 0;font-size:11px;line-height:1.6;color:#9ca3af">${escape(footer)}</p>`,
-      '</div></body></html>',
-    ].join("");
-    const text = [...paragraphs.slice(0, 3), `Thiết lập tài khoản và tham gia Picare Office: ${actionUrl}`, ...paragraphs.slice(3), "Trân trọng,\nPicare Office", footer].join("\n\n");
+      "Trân trọng,\nPicare Office",
+      footer,
+    ].join("\n\n");
+
     return this.sendMail({ to, subject, html, text, sender: "office" });
   }
 
@@ -702,6 +795,15 @@ class MailService {
   }
 
   static resetTransporter() {
+    for (const transporter of cachedTransporters.values()) {
+      if (typeof transporter?.close === "function") {
+        try {
+          transporter.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
     cachedTransporters.clear();
   }
 }
