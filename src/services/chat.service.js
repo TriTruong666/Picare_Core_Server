@@ -154,6 +154,13 @@ class ChatService {
       }
 
       socketService.addUsersToConversationRoom([normalizedUserId], conv.id);
+      if (!this._personalSpaceUserSet) {
+        this._personalSpaceUserSet = new Set();
+      }
+      if (this._personalSpaceUserSet.size >= 5000) {
+        this._personalSpaceUserSet.clear();
+      }
+      this._personalSpaceUserSet.add(normalizedUserId);
       return conv;
     })();
 
@@ -887,7 +894,7 @@ class ChatService {
     }
 
     try {
-      if (userId) {
+      if (userId && !this._personalSpaceUserSet?.has(String(userId).trim())) {
         await this.ensurePersonalSpace(userId);
       }
     } catch (err) {
@@ -916,6 +923,7 @@ class ChatService {
             {
               model: Message,
               as: "lastMessage",
+              attributes: { exclude: ["searchTokens"] },
               include: [
                 { model: User, as: "sender", attributes: SENDER_ATTRIBUTES },
               ],
@@ -2196,13 +2204,15 @@ class ChatService {
 
     const messages = await Message.findAll({
       where,
+      attributes: { exclude: ["searchTokens"] },
       include: [
         { model: User, as: "sender", attributes: SENDER_ATTRIBUTES },
-        { model: MessageAttachment, as: "attachments" },
-        { model: MessageReaction, as: "reactions" },
+        { model: MessageAttachment, as: "attachments", separate: true },
+        { model: MessageReaction, as: "reactions", separate: true },
         {
           model: Message,
           as: "replyTo",
+          attributes: { exclude: ["searchTokens"] },
           include: [
             { model: User, as: "sender", attributes: SENDER_ATTRIBUTES },
             { model: MessageAttachment, as: "attachments" },
@@ -2577,12 +2587,14 @@ class ChatService {
 
     const [fullMessage, members] = await Promise.all([
       Message.findByPk(message.id, {
+        attributes: { exclude: ["searchTokens"] },
         include: [
           { model: User, as: "sender", attributes: SENDER_ATTRIBUTES },
           { model: MessageAttachment, as: "attachments" },
           {
             model: Message,
             as: "replyTo",
+            attributes: { exclude: ["searchTokens"] },
             include: [
               { model: User, as: "sender", attributes: SENDER_ATTRIBUTES },
               { model: MessageAttachment, as: "attachments" },
@@ -2605,7 +2617,9 @@ class ChatService {
       "new_message",
       hydrated,
     );
-    await ssePublisher.publishToUsers(memberIds, "NEW_MESSAGE", hydrated);
+    void Promise.resolve(
+      ssePublisher.publishToUsers(memberIds, "NEW_MESSAGE", hydrated),
+    ).catch(() => {});
 
     // Non-blocking remote push dispatch to offline / backgrounded mobile devices
     const PushNotificationService = require("./push_notification.service");
@@ -3034,6 +3048,23 @@ class ChatService {
       };
     }
 
+    const hasUnread =
+      Number(membership.unreadCount || 0) > 0 ||
+      Number(membership.mentionCount || 0) > 0;
+    const readCursorChanged = Boolean(
+      lastReadMessageId && membership.lastReadMessageId !== lastReadMessageId,
+    );
+
+    if (!hasUnread && !readCursorChanged) {
+      return {
+        conversationId: this.toPublicConversationId(conversationId),
+        userId,
+        readAt: membership.lastReadAt,
+        lastReadMessageId: membership.lastReadMessageId || null,
+        unreadCount: 0,
+      };
+    }
+
     const readAt = new Date();
     await membership.update({
       lastReadAt: readAt,
@@ -3050,16 +3081,20 @@ class ChatService {
       unreadCount: 0,
     };
 
-    const members = await ConversationMember.findAll({
+    // Non-blocking fanout so marking a conversation read responds immediately
+    void ConversationMember.findAll({
       where: { conversationId, leftAt: null },
       attributes: ["userId"],
-    });
-    socketService.emitToConversationAndUsers(
-      conversationId,
-      members.map((m) => m.userId),
-      "message_read",
-      payload,
-    );
+    })
+      .then((members) => {
+        socketService.emitToConversationAndUsers(
+          conversationId,
+          members.map((m) => m.userId),
+          "message_read",
+          payload,
+        );
+      })
+      .catch(() => {});
 
     return payload;
   }
@@ -3493,6 +3528,11 @@ class ChatService {
       throw new ForbiddenException(ErrorCodes.CHAT_NOT_CONVERSATION_MEMBER);
     }
 
+    // Fast-path: skip 4-table JOIN when conversation has zero pinned messages
+    if (conversation.pinnedCount === 0) {
+      return [];
+    }
+
     const messageFilter = {
       deletedAt: null,
       [Op.and]: [
@@ -3511,6 +3551,7 @@ class ChatService {
         {
           model: Message,
           as: "message",
+          attributes: { exclude: ["searchTokens"] },
           where: messageFilter,
           required: true,
           include: [
