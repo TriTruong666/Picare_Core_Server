@@ -261,6 +261,53 @@ class SocketService {
       });
     });
 
+    // Low-latency Call Signaling events over Socket.IO (zero HTTP overhead on hot path)
+    socket.on("call:ringing", async ({ callId, deviceId } = {}, ack) => {
+      if (!callId) return;
+      try {
+        const CallService = require("./call.service");
+        const result = await CallService.markRinging({
+          callId,
+          userId,
+          deviceId: deviceId || null,
+        });
+        if (typeof ack === "function") ack({ ok: true, ...result });
+      } catch (err) {
+        if (typeof ack === "function") ack({ ok: false, error: err.message });
+      }
+    });
+
+    socket.on(
+      "call:media_state",
+      async ({ callId, isMuted, isCameraOn, upgradeToVideo } = {}, ack) => {
+        if (!callId) return;
+        try {
+          const CallService = require("./call.service");
+          const result = await CallService.updateMediaState({
+            callId,
+            userId,
+            isMuted,
+            isCameraOn,
+            upgradeToVideo: Boolean(upgradeToVideo),
+          });
+          if (typeof ack === "function") ack({ ok: true, ...result });
+        } catch (err) {
+          if (typeof ack === "function") ack({ ok: false, error: err.message });
+        }
+      },
+    );
+
+    socket.on("call:heartbeat", async ({ callId } = {}, ack) => {
+      if (!callId) return;
+      try {
+        const CallService = require("./call.service");
+        const result = await CallService.heartbeat({ callId, userId });
+        if (typeof ack === "function") ack({ ok: true, ...result });
+      } catch (err) {
+        if (typeof ack === "function") ack({ ok: false, error: err.message });
+      }
+    });
+
     socket.on("error", (err) => {
       console.error(`[SOCKET ERROR] Socket ${socket.id}:`, err);
     });
