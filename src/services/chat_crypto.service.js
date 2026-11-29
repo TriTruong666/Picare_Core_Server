@@ -478,6 +478,13 @@ class ChatCryptoService {
       ...(metadata.sticker?.pack
         ? { stickerPack: String(metadata.sticker.pack) }
         : {}),
+      ...(metadata.callLog?.callId
+        ? {
+            callId: String(metadata.callLog.callId),
+            callStatus: String(metadata.callLog.status || "ended"),
+            callMediaType: String(metadata.callLog.mediaType || "audio"),
+          }
+        : {}),
       ...(Array.isArray(metadata.mentions)
         ? { mentions: metadata.mentions }
         : {}),
