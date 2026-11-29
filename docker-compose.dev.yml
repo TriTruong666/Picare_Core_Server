@@ -54,6 +54,27 @@ services:
     networks:
       - picare-dev-network
 
+  # LiveKit WebRTC SFU (Voice / Video Calls)
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: picare-core-livekit-dev
+    restart: unless-stopped
+    command:
+      - "--config"
+      - "/etc/livekit.yaml"
+      - "--node-ip"
+      - "${LIVEKIT_NODE_IP:-192.168.0.102}"
+      - "--keys"
+      - "${LIVEKIT_API_KEY:-APIpicaredev01}: ${LIVEKIT_API_SECRET:-picare_dev_livekit_secret_key_32chars_min}"
+    ports:
+      - "7880:7880/tcp"
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    volumes:
+      - ./livekit.dev.yaml:/etc/livekit.yaml:ro
+    networks:
+      - picare-dev-network
+
   # Picare Core Hub Server
   server:
     build:
