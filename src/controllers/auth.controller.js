@@ -15,6 +15,12 @@ class AuthController {
     return platform === "mobile";
   }
 
+  static getClientApp(req) {
+    return String(req.headers?.["x-client-app"] || "")
+      .trim()
+      .toLowerCase();
+  }
+
   static setAuthCookie(res, token) {
     const isProduction = process.env.NODE_ENV === "production";
     res.cookie("token", token, {
@@ -55,6 +61,7 @@ class AuthController {
         password,
         ipAddress: getRequestIp(req),
         device: getRequestDevice(req),
+        clientApp: AuthController.getClientApp(req),
       });
 
       if (result.token) AuthController.setAuthCookie(res, result.token);
@@ -97,6 +104,7 @@ class AuthController {
       const result = await AuthService.resendLoginCode({
         challengeId: req.body.challengeId,
         ipAddress: getRequestIp(req),
+        clientApp: AuthController.getClientApp(req),
       });
       return ResponseHandler.success(res, result, "Đã gửi lại mã xác thực");
     } catch (error) {
@@ -209,6 +217,7 @@ class AuthController {
       const result = await PasswordResetService.requestReset({
         email: req.body.email,
         ipAddress: getRequestIp(req),
+        clientApp: AuthController.getClientApp(req),
       });
       return ResponseHandler.success(
         res,
@@ -239,6 +248,7 @@ class AuthController {
       const result = await PasswordResetService.resendResetCode({
         challengeId: req.body.challengeId,
         ipAddress: getRequestIp(req),
+        clientApp: AuthController.getClientApp(req),
       });
       return ResponseHandler.success(res, result, "Đã gửi lại mã OTP");
     } catch (error) {
