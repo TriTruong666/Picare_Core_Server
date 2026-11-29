@@ -217,6 +217,7 @@ class LoginVerificationService {
       expiresIn: this.config.ttlSeconds,
       resendAfter: this.config.resendCooldownSeconds,
       maskedEmail: this.maskEmail(user.email),
+      deliveryStatus: "queued",
     };
   }
 
@@ -254,12 +255,24 @@ class LoginVerificationService {
     throw new BadRequestException(ErrorCodes.AUTH_VERIFICATION_EXPIRED);
   }
 
-  static async resendChallenge({ challengeId, ipAddress, findUserById }) {
+  static async resendChallenge({
+    challengeId,
+    ipAddress,
+    clientApp = "",
+    findUserById,
+  }) {
     const challengeKey = this.challengeKey(challengeId);
-    const challengeUserId = await redis.hget(challengeKey, "userId");
+    const [challengeUserId, storedClientApp] = await Promise.all([
+      redis.hget(challengeKey, "userId"),
+      redis.hget(challengeKey, "clientApp"),
+    ]);
     if (!challengeUserId) {
       throw new BadRequestException(ErrorCodes.AUTH_VERIFICATION_EXPIRED);
     }
+
+    const resolvedClientApp =
+      String(clientApp || "").trim().toLowerCase() ||
+      String(storedClientApp || "").trim().toLowerCase();
 
     const pointerKey = this.pointerKey(challengeUserId);
     const cooldownKey = this.cooldownKey(challengeUserId);
@@ -301,16 +314,30 @@ class LoginVerificationService {
       throw new BadRequestException(ErrorCodes.AUTH_VERIFICATION_EXPIRED);
     }
 
-    try {
-      await MailService.sendLoginVerificationMail({
-        to: user.email,
-        code,
-        expiresInMinutes: Math.ceil(this.config.ttlSeconds / 60),
-        ipAddress,
+    const mailPayload = {
+      to: user.email,
+      code,
+      expiresInMinutes: Math.ceil(this.config.ttlSeconds / 60),
+      ipAddress,
+      clientApp: resolvedClientApp,
+    };
+
+    const onMailPermanentFailure = async (error) => {
+      console.error(
+        "[AUTH-OTP] Background login verification resend email failed permanently:",
+        error?.message || error,
+      );
+      await redis.del(cooldownKey).catch(() => {});
+    };
+
+    if (typeof MailService.dispatchLoginVerificationMail === "function") {
+      MailService.dispatchLoginVerificationMail(mailPayload, {
+        onFailure: onMailPermanentFailure,
       });
-    } catch (error) {
-      await redis.del(challengeKey, pointerKey, cooldownKey);
-      throw error;
+    } else {
+      Promise.resolve(MailService.sendLoginVerificationMail(mailPayload)).catch(
+        onMailPermanentFailure,
+      );
     }
 
     return {
@@ -318,6 +345,7 @@ class LoginVerificationService {
       expiresIn: await redis.ttl(challengeKey),
       resendAfter: this.config.resendCooldownSeconds,
       maskedEmail: this.maskEmail(user.email),
+      deliveryStatus: "queued",
     };
   }
 }
