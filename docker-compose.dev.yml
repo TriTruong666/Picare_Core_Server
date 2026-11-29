@@ -69,7 +69,6 @@ services:
     ports:
       - "7880:7880/tcp"
       - "7881:7881/tcp"
-      - "7882:7882/udp"
     volumes:
       - ./livekit.dev.yaml:/etc/livekit.yaml:ro
     networks:

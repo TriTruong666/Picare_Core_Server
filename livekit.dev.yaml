@@ -2,8 +2,10 @@ port: 7880
 bind_addresses:
   - "0.0.0.0"
 rtc:
+  # Docker Desktop on macOS SNATs LAN UDP packets via 192.168.65.1, which breaks
+  # UDP ICE pair switching & causes DTLS/SRTP timeouts. Expose only ICE-TCP on 7881 in Docker dev.
   tcp_port: 7881
-  udp_port: 7882
+  allow_tcp_fallback: true
   use_external_ip: false
 logging:
   level: info
