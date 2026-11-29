@@ -268,6 +268,42 @@ const appConfig = {
     },
   },
 
+  call: {
+    ringTimeoutMs:
+      parseInt(process.env.CALL_RING_TIMEOUT_MS, 10) || 40 * 1000,
+    disconnectGraceMs:
+      parseInt(process.env.CALL_DISCONNECT_GRACE_MS, 10) || 20 * 1000,
+    maxCallDurationSeconds:
+      parseInt(process.env.CALL_MAX_DURATION_SECONDS, 10) || 4 * 60 * 60,
+    maxGroupParticipants:
+      parseInt(process.env.CALL_MAX_GROUP_PARTICIPANTS, 10) || 16,
+    livekit: {
+      url: String(process.env.LIVEKIT_URL || "").trim(),
+      apiKey: String(process.env.LIVEKIT_API_KEY || "").trim(),
+      apiSecret: String(process.env.LIVEKIT_API_SECRET || "").trim(),
+      tokenTtlSeconds:
+        parseInt(process.env.LIVEKIT_TOKEN_TTL_SECONDS, 10) || 2 * 60 * 60,
+    },
+  },
+
+  push: {
+    apns: {
+      keyId: String(process.env.APNS_KEY_ID || "").trim(),
+      teamId: String(process.env.APNS_TEAM_ID || "").trim(),
+      bundleId: String(process.env.APNS_BUNDLE_ID || "vn.picare.office").trim(),
+      privateKeyP8: String(process.env.APNS_KEY_P8 || "").trim(),
+      privateKeyPath: String(process.env.APNS_KEY_P8_PATH || "").trim(),
+      useSandbox: parseBoolean(
+        process.env.APNS_USE_SANDBOX,
+        process.env.NODE_ENV !== "production",
+      ),
+    },
+    fcm: {
+      serviceAccountJson: String(process.env.FCM_SERVICE_ACCOUNT_JSON || "").trim(),
+      serviceAccountPath: String(process.env.FCM_SERVICE_ACCOUNT_PATH || "").trim(),
+    },
+  },
+
   fptAi: {
     apiKey:
       process.env.FPT_AI_API_KEY || process.env.ID_RECOGNITION_API_KEY || "",
