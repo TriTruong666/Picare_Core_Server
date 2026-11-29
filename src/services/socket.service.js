@@ -143,15 +143,33 @@ class SocketService {
         console.warn("[SOCKET]: Auto join conversations error:", err.message);
       });
 
+    // Notify CallService on connect/reconnect to cancel disconnect grace & push active call snapshot
+    try {
+      const CallService = require("./call.service");
+      CallService.handleUserReconnected(userId, socket).catch(() => {});
+    } catch {
+      // ignore during isolated tests
+    }
+
     socket.on("disconnect", () => {
       console.log(
         `[SOCKET]: Client disconnected: ${socket.id} (User: ${userId})`,
       );
       const userSockets = this.connectedUsers.get(userId);
+      let wentOffline = false;
       if (userSockets) {
         userSockets.delete(socket.id);
         if (userSockets.size === 0) {
           this.connectedUsers.delete(userId);
+          wentOffline = true;
+        }
+      }
+      if (wentOffline) {
+        try {
+          const CallService = require("./call.service");
+          CallService.handleUserDisconnected(userId).catch(() => {});
+        } catch {
+          // ignore
         }
       }
     });
