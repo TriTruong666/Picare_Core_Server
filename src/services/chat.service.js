@@ -1680,6 +1680,191 @@ class ChatService {
   }
 
   /**
+   * Tạo & phát thẻ lịch sử cuộc gọi (`type: "call"`) vào phòng chat ngay khi cuộc gọi kết thúc / nhỡ / từ chối / hủy.
+   * - Idempotent theo `clientMessageId = "call-log:<callId>"` (chống ghi trùng 2 lần).
+   * - Mã hoá nội dung & metadata bằng DEK phòng chat chuẩn Defense-in-Depth.
+   * - Tự tăng `unreadCount` cho người nghe nếu là cuộc gọi nhỡ (`status === "missed"`).
+   */
+  static async createCallLogMessage(conversationId, callLog = {}, notifyUserIds = null) {
+    if (!conversationId || !callLog?.callId || !callLog?.initiatorId) {
+      return null;
+    }
+
+    const dbConversationId = this.resolveDbConversationId(conversationId);
+    const clientMessageId = `call-log:${String(callLog.callId)}`;
+
+    const existing = await Message.findOne({
+      where: {
+        conversationId: dbConversationId,
+        clientMessageId,
+      },
+      attributes: ["id"],
+    });
+    if (existing) {
+      return null;
+    }
+
+    const conversation = await Conversation.findByPk(dbConversationId);
+    if (!conversation) return null;
+
+    const { dek, version: dekVersion } =
+      await this._getOrEnsureConversationDek(conversation);
+
+    const mediaType = callLog.mediaType === "video" ? "video" : "audio";
+    const status = String(callLog.status || "ended");
+    const durationSeconds = Math.max(0, Math.floor(Number(callLog.durationSeconds) || 0));
+    const isVideo = mediaType === "video";
+
+    const formatDurationText = (secs) => {
+      const h = Math.floor(secs / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      const s = secs % 60;
+      const mm = String(m).padStart(2, "0");
+      const ss = String(s).padStart(2, "0");
+      return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+    };
+
+    let fallbackContent = isVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
+    if (status === "ended" && durationSeconds > 0) {
+      fallbackContent = `${fallbackContent} · ${formatDurationText(durationSeconds)}`;
+    } else if (status === "missed") {
+      fallbackContent = isVideo ? "Cuộc gọi video nhỡ" : "Cuộc gọi nhỡ";
+    } else if (status === "declined") {
+      fallbackContent = isVideo ? "Cuộc gọi video bị từ chối" : "Cuộc gọi bị từ chối";
+    } else if (status === "cancelled") {
+      fallbackContent = isVideo ? "Cuộc gọi video đã hủy" : "Cuộc gọi đã hủy";
+    } else if (status === "busy") {
+      fallbackContent = "Người nhận đang bận";
+    } else if (status === "failed") {
+      fallbackContent = "Cuộc gọi không thành công";
+    }
+
+    const normalizedCallLog = {
+      callId: String(callLog.callId),
+      mediaType,
+      scope: callLog.scope === "group" ? "group" : "private",
+      status,
+      endReason: callLog.endReason ? String(callLog.endReason) : null,
+      initiatorId: String(callLog.initiatorId),
+      initiatorName: callLog.initiatorName
+        ? String(callLog.initiatorName)
+        : "Thành viên Picare",
+      durationSeconds,
+      joinedCount: Number(callLog.joinedCount || 1),
+      participantCount: Number(callLog.participantCount || 2),
+      startedAt: callLog.startedAt || new Date().toISOString(),
+      answeredAt: callLog.answeredAt || null,
+      endedAt: callLog.endedAt || new Date().toISOString(),
+    };
+
+    const messageId = randomUUID();
+    const actorId = String(callLog.initiatorId);
+    const normalizedMetadata = {
+      schemaVersion: 1,
+      callLog: normalizedCallLog,
+    };
+
+    const encryptedMetaResult = chatCryptoService.encryptMetadata({
+      dek,
+      conversationId: conversation.id,
+      senderId: actorId,
+      messageId,
+      metadata: normalizedMetadata,
+    });
+    const encryptedContentResult = chatCryptoService.encryptMessageContent({
+      dek,
+      conversationId: conversation.id,
+      senderId: actorId,
+      messageId,
+      plaintext: fallbackContent,
+      extraSearchTerms: encryptedMetaResult.extraSearchTerms || [],
+      keyVersion: dekVersion,
+    });
+
+    const now = new Date();
+    const message = await Message.create({
+      id: messageId,
+      conversationId: conversation.id,
+      senderId: actorId,
+      type: "call",
+      clientMessageId,
+      content: encryptedContentResult.content,
+      ciphertext: encryptedContentResult.ciphertext,
+      iv: encryptedContentResult.iv,
+      authTag: encryptedContentResult.authTag,
+      keyVersion: encryptedContentResult.keyVersion,
+      searchTokens: encryptedContentResult.searchTokens,
+      metadata: encryptedMetaResult.publicMetadata,
+      encryptedMetadata: encryptedMetaResult.encryptedMetadata,
+      metadataIv: encryptedMetaResult.metadataIv,
+      metadataAuthTag: encryptedMetaResult.metadataAuthTag,
+      createdAt: now,
+    });
+
+    const updatePromises = [
+      Conversation.update(
+        { lastMessageId: message.id, lastMessageAt: now },
+        { where: { id: conversation.id } },
+      ),
+      ConversationMember.update(
+        { hiddenAt: null },
+        {
+          where: {
+            conversationId: conversation.id,
+            leftAt: null,
+            hiddenAt: { [Op.ne]: null },
+          },
+        },
+      ),
+    ];
+
+    // Mark unread for callees when a call is missed or cancelled before answer
+    if (status === "missed" || status === "cancelled") {
+      updatePromises.push(
+        ConversationMember.increment("unreadCount", {
+          by: 1,
+          where: {
+            conversationId: conversation.id,
+            userId: { [Op.ne]: actorId },
+            leftAt: null,
+          },
+        }),
+      );
+    }
+
+    await Promise.all(updatePromises);
+
+    const fullMessage = await Message.findByPk(message.id, {
+      include: [
+        { model: User, as: "sender", attributes: SENDER_ATTRIBUTES },
+        { model: MessageAttachment, as: "attachments" },
+      ],
+    });
+    const hydrated = this.hydrateMessage(fullMessage || message, dek);
+
+    let recipients = notifyUserIds;
+    if (!Array.isArray(recipients) || recipients.length === 0) {
+      const members = await ConversationMember.findAll({
+        where: { conversationId: conversation.id, leftAt: null },
+        attributes: ["userId"],
+      });
+      recipients = members.map((m) => m.userId);
+    }
+
+    if (recipients.length > 0) {
+      socketService.emitToConversationAndUsers(
+        conversation.id,
+        recipients,
+        "new_message",
+        hydrated,
+      );
+      await ssePublisher.publishToUsers(recipients, "NEW_MESSAGE", hydrated);
+    }
+
+    return { hydrated, createdAt: now };
+  }
+
+  /**
    * Thêm thành viên vào nhóm (chỉ Quản trị viên - người tạo phòng)
    */
   static async addMembers(conversationId, requesterId, newMemberIds, userRole = null) {
