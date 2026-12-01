@@ -159,11 +159,31 @@ service S3Service {
   rpc DownloadObject (S3ObjectRequest) returns (stream S3DownloadChunk) {}
   rpc GetObjectMetadata (S3ObjectRequest) returns (S3ObjectMetadataResponse) {}
   rpc DeleteObject (S3ObjectRequest) returns (S3DeleteObjectResponse) {}
+  rpc CreatePresignedUpload (S3PresignedUploadRequest) returns (S3PresignedUploadResponse) {}
+  rpc FinalizeDirectUpload (S3FinalizeDirectUploadRequest) returns (S3FinalizeDirectUploadResponse) {}
 }
 
 service MailService {
   rpc SendOfficeInvitationMail (OfficeInvitationMailRequest) returns (MailSendResponse) {}
   rpc SendOrderReturnSigningMail (OrderReturnSigningMailRequest) returns (MailSendResponse) {}
+  rpc SendInterviewInvitationMail (InterviewInvitationMailRequest) returns (MailSendResponse) {}
+}
+
+message InterviewInvitationMailRequest {
+  string to = 1;
+  string candidateName = 2;
+  string positionTitle = 3;
+  string departmentName = 4;
+  string levelLabel = 5;
+  string scheduledStartAt = 6;
+  string expiresAt = 7;
+  int32 durationMinutes = 8;
+  string accessKey = 9;
+  string webJoinUrl = 10;
+  string iosAppUrl = 11;
+  string androidAppUrl = 12;
+  string introNote = 13;
+  string sessionCode = 14;
 }
 
 message OfficeInvitationMailRequest {
@@ -256,6 +276,48 @@ message S3ObjectMetadataResponse {
 message S3DeleteObjectResponse {
   bool success = 1;
   bool deletedRecord = 2;
+}
+
+message S3PresignedUploadRequest {
+  string originalName = 1;
+  string mimeType = 2;
+  int64 fileSize = 3;
+  string folder = 4;
+  int32 expiresIn = 5;
+}
+
+message S3PresignedUploadResponse {
+  bool success = 1;
+  string message = 2;
+  string key = 3;
+  string uploadUrl = 4;
+  string resolvedMimeType = 5;
+  int32 expiresIn = 6;
+  string s3Url = 7;
+}
+
+message S3FinalizeDirectUploadRequest {
+  string key = 1;
+  string originalName = 2;
+  string mimeType = 3;
+  string folder = 4;
+  string clientId = 5;
+  string uploadedBy = 6;
+  string description = 7;
+  string visibility = 8;
+  int64 maxAllowedBytes = 9;
+}
+
+message S3FinalizeDirectUploadResponse {
+  bool success = 1;
+  string message = 2;
+  string key = 3;
+  string url = 4;
+  string etag = 5;
+  string recordId = 6;
+  int64 fileSize = 7;
+  string mimeType = 8;
+  bool reused = 9;
 }
 
 service ChatService {

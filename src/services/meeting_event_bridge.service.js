@@ -5,10 +5,12 @@ const config = require("../config/app.config");
 const PushNotificationService = require("./push_notification.service");
 
 const MEETINGS_REDIS_CHANNEL = "sse:meetings";
+const USER_NOTIFICATIONS_REDIS_CHANNEL = "sse:user_notifications";
 
 const ALLOWED_MEETING_EVENTS = new Set([
   "meeting_created",
   "meeting_invited",
+  "meeting_upcoming_soon",
   "meeting_participant_joined",
   "meeting_participant_left",
   "meeting_media_updated",
@@ -18,11 +20,25 @@ const ALLOWED_MEETING_EVENTS = new Set([
   "meeting_ended",
 ]);
 
+const ALLOWED_USER_NOTIFICATION_EVENTS = new Set([
+  "notification_created",
+  "notification_updated",
+  "notification_deleted",
+  "notification_read",
+  "notification_read_all",
+  "interview_participant_joined",
+  "interview_participant_left",
+  "interview_media_updated",
+  "interview_message",
+  "interview_ended",
+  "interview_extended",
+]);
+
 /**
- * Bridges real-time Meeting events published by `Picare-Office-Server` onto the shared
- * Redis Event Bus (`sse:meetings`) straight into `Picare_Core_Server`'s Socket.IO rooms
- * (`user:{userId}`) for <30ms mobile/web delivery AND dispatches high-priority remote
- * push notifications (`PICARE_MEETING_INVITE`) to backgrounded devices.
+ * Bridges real-time Meeting & Unified User Notification events published by `Picare-Office-Server`
+ * onto the shared Redis Event Bus (`sse:meetings` & `sse:user_notifications`) straight into
+ * `Picare_Core_Server`'s Socket.IO rooms (`user:{userId}`) for <30ms mobile/web delivery
+ * AND dispatches high-priority remote push notifications (meeting invites + 15m reminders).
  */
 function subscribeToMeetingEvents(socketService) {
   const eventBusCfg = config.eventBusRedis || config.redis || {};
@@ -35,18 +51,28 @@ function subscribeToMeetingEvents(socketService) {
     retryStrategy: (times) => Math.min(times * 100, 3000),
   });
 
+  const subscribeAll = () => {
+    subscriber
+      .subscribe(MEETINGS_REDIS_CHANNEL, USER_NOTIFICATIONS_REDIS_CHANNEL)
+      .catch((err) => {
+        console.warn("[EVENT_BRIDGE]: Subscribe error:", err.message);
+      });
+  };
+
   subscriber.on("error", (err) => {
-    console.warn("[MEETING_BRIDGE]: Redis subscriber error:", err.message);
+    console.warn("[EVENT_BRIDGE]: Redis subscriber error:", err.message);
   });
 
-  subscriber.on("ready", () => {
-    subscriber.subscribe(MEETINGS_REDIS_CHANNEL).catch((err) => {
-      console.warn("[MEETING_BRIDGE]: Subscribe error:", err.message);
-    });
-  });
+  subscriber.on("ready", subscribeAll);
 
   subscriber.on("message", (channel, rawMessage) => {
-    if (channel !== MEETINGS_REDIS_CHANNEL) return;
+    if (
+      channel !== MEETINGS_REDIS_CHANNEL &&
+      channel !== USER_NOTIFICATIONS_REDIS_CHANNEL
+    ) {
+      return;
+    }
+
     let envelope;
     try {
       envelope = JSON.parse(rawMessage);
@@ -55,8 +81,6 @@ function subscribeToMeetingEvents(socketService) {
     }
 
     const eventName = String(envelope?.event || "").trim();
-    if (!ALLOWED_MEETING_EVENTS.has(eventName)) return;
-
     const data = envelope?.data || {};
     const targetUserIds = Array.isArray(envelope?.targetUserIds)
       ? envelope.targetUserIds.map((u) => String(u)).filter(Boolean)
@@ -66,12 +90,22 @@ function subscribeToMeetingEvents(socketService) {
 
     if (targetUserIds.length === 0) return;
 
-    // 1. Instant <30ms Socket.IO delivery to all connected mobile & web sessions
+    // A. Unified User Notifications channel -> instant <30ms Socket.IO relay
+    if (channel === USER_NOTIFICATIONS_REDIS_CHANNEL) {
+      if (!ALLOWED_USER_NOTIFICATION_EVENTS.has(eventName)) return;
+      if (socketService && typeof socketService.emitToUsers === "function") {
+        socketService.emitToUsers(targetUserIds, eventName, data);
+      }
+      return;
+    }
+
+    // B. Meeting channel -> instant Socket.IO relay + remote OS push
+    if (!ALLOWED_MEETING_EVENTS.has(eventName)) return;
+
     if (socketService && typeof socketService.emitToUsers === "function") {
       socketService.emitToUsers(targetUserIds, eventName, data);
     }
 
-    // 2. High-priority remote OS push for mid-meeting invites & instant meetings (backgrounded devices)
     if (
       eventName === "meeting_invited" ||
       (eventName === "meeting_created" && data.scheduleType === "INSTANT")
@@ -95,17 +129,29 @@ function subscribeToMeetingEvents(socketService) {
           inviterAvatarUrl: data.inviterAvatarUrl || null,
           isDirectInvite: eventName === "meeting_invited",
         }).catch((err) => {
-          console.warn("[MEETING_BRIDGE]: Push dispatch error:", err.message);
+          console.warn("[MEETING_BRIDGE]: Invite push error:", err.message);
         });
       }
+    } else if (eventName === "meeting_upcoming_soon") {
+      void PushNotificationService.sendMeetingReminderPush({
+        targetUserIds,
+        meetingId: data.meetingId,
+        meetingCode: data.code || "",
+        timeRange: data.timeRange || "",
+        title: data.title || "Cuộc họp sắp bắt đầu",
+        minutesLeft: Number(data.minutesLeft || 15),
+      }).catch((err) => {
+        console.warn("[MEETING_BRIDGE]: Reminder push error:", err.message);
+      });
     }
   });
 
-  subscriber.subscribe(MEETINGS_REDIS_CHANNEL).catch(() => {});
+  subscribeAll();
   return subscriber;
 }
 
 module.exports = {
   MEETINGS_REDIS_CHANNEL,
+  USER_NOTIFICATIONS_REDIS_CHANNEL,
   subscribeToMeetingEvents,
 };

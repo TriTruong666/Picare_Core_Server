@@ -278,11 +278,34 @@ class PushNotificationService {
         return { apns: 0, fcm: 0, expo: 0 };
       }
 
+      // Skip remote OS push for any mobile platform where the callee currently has an
+      // active foreground Socket.IO session (they already receive `call:incoming` in-app
+      // and must NEVER see an OS notification while inside the app).
+      let socketService = null;
+      try {
+        socketService = require("./socket.service");
+      } catch {
+        socketService = null;
+      }
+
+      const isUserPlatformInForeground = (userId, platform) => {
+        if (
+          !socketService ||
+          typeof socketService.getForegroundMobilePlatforms !== "function"
+        ) {
+          return false;
+        }
+        return socketService.getForegroundMobilePlatforms(userId).has(platform);
+      };
+
       const apnsVoipRows = [];
       const fcmRows = [];
       const androidFcmDeviceKeys = new Set();
 
       for (const row of tokens) {
+        if (isUserPlatformInForeground(row.userId, row.platform)) {
+          continue;
+        }
         if (row.platform === "ios" && row.tokenType === "apns_voip") {
           apnsVoipRows.push(row);
         } else if (row.platform === "android" && row.tokenType === "fcm") {
@@ -298,6 +321,9 @@ class PushNotificationService {
       const androidExpoEntries = [];
       for (const row of tokens) {
         if (row.platform === "android" && row.tokenType === "expo") {
+          if (isUserPlatformInForeground(row.userId, row.platform)) {
+            continue;
+          }
           const deviceKey = `${row.userId}:${row.deviceId}`;
           if (androidFcmDeviceKeys.has(deviceKey)) continue;
           androidExpoEntries.push({
@@ -309,7 +335,7 @@ class PushNotificationService {
                 ? "Cuộc gọi video đến • Picare Office"
                 : "Cuộc gọi thoại đến • Picare Office",
               sound: "default",
-              channelId: "picare_calls_incoming_v1",
+              channelId: "picare_calls_incoming_aurora_v2",
               categoryId: "PICARE_INCOMING_CALL",
               priority: "high",
               ttl: 35,
@@ -386,9 +412,25 @@ class PushNotificationService {
     try {
       if (!conversation || !message) return;
 
+      // Never spam OS push for system logs (member joined/left/renamed) or non-missed call logs
+      if (message.type === "system") return;
+      if (message.type === "call" || message.metadata?.callLog) {
+        const callStatus = String(message.metadata?.callLog?.status || "").toLowerCase();
+        if (callStatus && callStatus !== "missed" && callStatus !== "cancelled") {
+          return;
+        }
+      }
+
+      const senderKey = String(senderId || "").trim();
       const recipientUserIds = members
-        .filter((m) => m && m.userId && m.userId !== senderId && !m.isMuted)
-        .map((m) => m.userId);
+        .filter(
+          (m) =>
+            m &&
+            m.userId &&
+            String(m.userId).trim() !== senderKey &&
+            !m.isMuted,
+        )
+        .map((m) => String(m.userId).trim());
 
       if (recipientUserIds.length === 0) return;
 
@@ -594,6 +636,103 @@ class PushNotificationService {
       }
     } catch (error) {
       console.error("[MEETING_PUSH_DISPATCH_ERROR]:", error?.message || error);
+    }
+  }
+
+  /**
+   * 15-minute upcoming meeting reminder remote push (`PICARE_MEETING_REMINDER`).
+   * Skips platforms where the user already has an active foreground Socket.IO session
+   * (foreground renders Picare's native Dynamic Island / Obsidian banner immediately).
+   */
+  static async sendMeetingReminderPush({
+    targetUserIds = [],
+    meetingId,
+    meetingCode = "",
+    timeRange = "",
+    title = "Cuộc họp sắp bắt đầu",
+    minutesLeft = 15,
+  }) {
+    try {
+      const cleanIds = [...new Set(targetUserIds.map(String).filter(Boolean))];
+      if (!meetingId || cleanIds.length === 0) return;
+
+      const tokens = await UserPushToken.findAll({
+        where: {
+          userId: { [Op.in]: cleanIds },
+          isActive: true,
+          tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
+        },
+        attributes: ["id", "userId", "platform", "tokenType", "token"],
+      });
+      if (tokens.length === 0) return;
+
+      let socketService = null;
+      try {
+        socketService = require("./socket.service");
+      } catch {
+        socketService = null;
+      }
+
+      const mins = Math.max(1, Number(minutesLeft || 15));
+      const pushTitle = "Sắp tới giờ họp";
+      const pushBody = formatNotificationBody(
+        `Còn ${mins} phút nữa cuộc họp "${title}", vui lòng chuẩn bị`,
+      );
+      const threadId = `picare:meeting:${meetingId}`;
+      const expoMessages = [];
+
+      for (const row of tokens) {
+        if (
+          socketService &&
+          typeof socketService.getForegroundMobilePlatforms === "function"
+        ) {
+          const activePlatforms = socketService.getForegroundMobilePlatforms(
+            row.userId,
+          );
+          if (activePlatforms.has(row.platform)) {
+            continue;
+          }
+        }
+
+        if (row.tokenType === "expo") {
+          expoMessages.push({
+            tokenId: row.id,
+            payload: {
+              to: row.token,
+              title: pushTitle,
+              ...(meetingCode || timeRange
+                ? { subtitle: [meetingCode, timeRange].filter(Boolean).join(" · ") }
+                : {}),
+              body: pushBody,
+              sound:
+                row.platform === "ios"
+                  ? "chat_notification_sound_mobile.wav"
+                  : "default",
+              channelId: "picare_meeting_invites_v1",
+              priority: "high",
+              interruptionLevel: "time-sensitive",
+              mutableContent: true,
+              data: {
+                domain: "meeting",
+                type: "MEETING_UPCOMING_SOON",
+                priority: "high",
+                meetingId: String(meetingId),
+                meetingCode: String(meetingCode || ""),
+                timeRange: String(timeRange || ""),
+                minutesLeft: String(mins),
+                title: String(title || ""),
+                threadId,
+              },
+            },
+          });
+        }
+      }
+
+      if (expoMessages.length > 0) {
+        await this.sendExpoPushBatch(expoMessages);
+      }
+    } catch (error) {
+      console.error("[MEETING_REMINDER_PUSH_ERROR]:", error?.message || error);
     }
   }
 

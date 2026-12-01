@@ -118,4 +118,76 @@ module.exports = {
       });
     }
   },
+  async sendInterviewInvitationMail(call, callback) {
+    try {
+      const { timingSafeEqual } = require("node:crypto");
+      const expected = Buffer.from(
+        process.env.GRPC_OFFICE_MAIL_SERVICE_TOKEN || "",
+      );
+      const provided = Buffer.from(
+        String(call.metadata?.get("x-service-token")?.[0] || ""),
+      );
+      if (
+        !expected.length ||
+        expected.length !== provided.length ||
+        !timingSafeEqual(expected, provided)
+      ) {
+        return callback({
+          code: grpc.status.UNAUTHENTICATED,
+          details: "Office mail service token không hợp lệ",
+        });
+      }
+
+      const request = call.request || {};
+      const requiredFields = [
+        "to",
+        "candidateName",
+        "positionTitle",
+        "scheduledStartAt",
+        "expiresAt",
+        "accessKey",
+      ];
+      const missing = requiredFields.filter(
+        (field) => !String(request[field] || "").trim(),
+      );
+      if (missing.length > 0) {
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          details: `Thiếu thông tin thư mời phỏng vấn: ${missing.join(", ")}`,
+        });
+      }
+      if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(String(request.to).trim())) {
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          details: "Email ứng viên không hợp lệ",
+        });
+      }
+      if (
+        !Number.isFinite(Date.parse(request.scheduledStartAt)) ||
+        !Number.isFinite(Date.parse(request.expiresAt)) ||
+        Date.parse(request.expiresAt) <= Date.parse(request.scheduledStartAt)
+      ) {
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          details: "Thời gian phỏng vấn không hợp lệ",
+        });
+      }
+
+      const result = await MailService.sendInterviewInvitationMail(request);
+      if (!result.accepted?.length || result.rejected?.length) {
+        throw new Error("Máy chủ mail không chấp nhận địa chỉ người nhận");
+      }
+
+      callback(null, {
+        success: true,
+        message: "Đã gửi thư mời phỏng vấn thành công",
+        messageId: result.messageId || "",
+      });
+    } catch (error) {
+      callback({
+        code: grpc.status.INTERNAL,
+        details: error.message || "Không gửi được thư mời phỏng vấn",
+      });
+    }
+  },
 };

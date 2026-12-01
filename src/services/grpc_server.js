@@ -67,11 +67,14 @@ function startGrpcServer(port = 50051) {
     DownloadObject: grpcS3Handler.downloadObject,
     GetObjectMetadata: grpcS3Handler.getObjectMetadata,
     DeleteObject: grpcS3Handler.deleteObject,
+    CreatePresignedUpload: grpcS3Handler.createPresignedUpload,
+    FinalizeDirectUpload: grpcS3Handler.finalizeDirectUpload,
   });
 
   server.addService(authProto.MailService.service, {
     SendOfficeInvitationMail: grpcMailHandler.sendOfficeInvitationMail,
     SendOrderReturnSigningMail: grpcMailHandler.sendOrderReturnSigningMail,
+    SendInterviewInvitationMail: grpcMailHandler.sendInterviewInvitationMail,
   });
 
   server.addService(authProto.ChatService.service, {

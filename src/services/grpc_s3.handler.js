@@ -68,9 +68,22 @@ const requireObjectKey = (call, callback) => {
 
 const grpcError = (error) => {
   const notFound =
-    error?.name === "NotFound" || error?.$metadata?.httpStatusCode === 404;
+    error?.name === "NotFound" ||
+    error?.name === "NotFoundException" ||
+    error?.statusCode === 404 ||
+    error?.$metadata?.httpStatusCode === 404;
+  const badRequest =
+    error?.name === "BadRequestException" || error?.statusCode === 400;
+  const forbidden =
+    error?.name === "ForbiddenException" || error?.statusCode === 403;
   return {
-    code: notFound ? grpc.status.NOT_FOUND : grpc.status.INTERNAL,
+    code: notFound
+      ? grpc.status.NOT_FOUND
+      : badRequest
+        ? grpc.status.INVALID_ARGUMENT
+        : forbidden
+          ? grpc.status.PERMISSION_DENIED
+          : grpc.status.INTERNAL,
     details: error?.message || "S3 operation failed",
   };
 };
@@ -254,6 +267,113 @@ const grpcS3Handler = {
       callback(null, {
         success: true,
         deletedRecord: result.deletedRecord,
+      });
+    } catch (error) {
+      callback(grpcError(error));
+    }
+  },
+
+  async createPresignedUpload(call, callback) {
+    try {
+      if (!requireAuthorization(call, callback)) return;
+      const request = call.request || {};
+      const fileSize = Number(request.fileSize) || 0;
+
+      if (fileSize < 0) {
+        return fail(
+          callback,
+          grpc.status.INVALID_ARGUMENT,
+          "Dung lượng tệp không hợp lệ",
+        );
+      }
+      if (fileSize > maxFileUploadBytes) {
+        return fail(
+          callback,
+          grpc.status.RESOURCE_EXHAUSTED,
+          `File vượt quá giới hạn hệ thống (${maxFileUploadMb} MB)`,
+        );
+      }
+
+      const originalName = String(request.originalName || "upload.bin")
+        .trim()
+        .slice(0, 512);
+      const folder = String(request.folder || "uploads")
+        .trim()
+        .replace(/^\/+|\/+$/g, "");
+      if (!folder || folder.includes("..")) {
+        return fail(
+          callback,
+          grpc.status.INVALID_ARGUMENT,
+          "Thư mục lưu trữ không hợp lệ",
+        );
+      }
+
+      // Kiểm tra prefix trước khi cấp presigned URL
+      const previewKey = `${folder}/probe`;
+      if (!requireObjectKey({ request: { key: previewKey } }, callback)) return;
+
+      const presigned = await S3Service.createPresignedDirectUpload({
+        originalName,
+        mimeType: request.mimeType || "application/octet-stream",
+        folder,
+        expiresIn: Number(request.expiresIn) || 900,
+      });
+
+      if (!requireObjectKey({ request: { key: presigned.key } }, callback)) {
+        return;
+      }
+
+      callback(null, {
+        success: true,
+        message: "Tạo URL upload trực tiếp thành công",
+        key: presigned.key,
+        uploadUrl: presigned.uploadUrl,
+        resolvedMimeType: presigned.resolvedMimeType,
+        expiresIn: presigned.expiresIn,
+        s3Url: presigned.s3Url,
+      });
+    } catch (error) {
+      callback(grpcError(error));
+    }
+  },
+
+  async finalizeDirectUpload(call, callback) {
+    try {
+      if (!requireAuthorization(call, callback)) return;
+      const key = requireObjectKey(call, callback);
+      if (!key) return;
+
+      const request = call.request || {};
+      const requestedMaxBytes = Number(request.maxAllowedBytes) || 0;
+      const effectiveMaxBytes =
+        requestedMaxBytes > 0
+          ? Math.min(requestedMaxBytes, maxFileUploadBytes)
+          : maxFileUploadBytes;
+
+      const result = await S3Service.registerDirectUpload({
+        key,
+        originalName: String(request.originalName || "").slice(0, 512),
+        mimeType: String(request.mimeType || "").slice(0, 128),
+        folder: String(request.folder || "").trim(),
+        clientId: optionalUuid(request.clientId),
+        uploadedBy: optionalUuid(request.uploadedBy),
+        description: request.description || null,
+        visibility: request.visibility || "private",
+        maxAllowedBytes: effectiveMaxBytes,
+      });
+
+      callback(null, {
+        success: true,
+        message: result.reused
+          ? "Tệp đã được đồng bộ trước đó"
+          : "Đồng bộ tệp lên Core S3 thành công",
+        key: result.key,
+        url: result.url,
+        etag: result.etag || "",
+        recordId: String(result.record?.assetId || result.record?.id || ""),
+        fileSize: Number(result.fileSize) || 0,
+        mimeType: result.mimeType || "application/octet-stream",
+        reused: Boolean(result.reused),
       });
     } catch (error) {
       callback(grpcError(error));

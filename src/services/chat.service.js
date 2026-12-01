@@ -1867,6 +1867,31 @@ class ChatService {
         hydrated,
       );
       await ssePublisher.publishToUsers(recipients, "NEW_MESSAGE", hydrated);
+
+      if (status === "missed" || status === "cancelled") {
+        const missedRecipients = recipients
+          .map((uid) => String(uid))
+          .filter((uid) => uid && uid !== String(actorId));
+        if (missedRecipients.length > 0) {
+          const isGroupConv = conversation.type === "group";
+          void ssePublisher.publishMissedCallEvent({
+            callId: normalizedCallLog.callId,
+            conversationId: this.toPublicConversationId(conversation.id),
+            isGroup: isGroupConv,
+            groupName: isGroupConv ? conversation.name || "Nhóm trò chuyện" : null,
+            mediaType,
+            status,
+            callerId: actorId,
+            callerName:
+              fullMessage?.sender?.name ||
+              normalizedCallLog.initiatorName ||
+              "Đồng nghiệp",
+            callerAvatarUrl: fullMessage?.sender?.avatarUrl || null,
+            recipientUserIds: missedRecipients,
+            createdAt: now.toISOString(),
+          });
+        }
+      }
     }
 
     return { hydrated, createdAt: now };

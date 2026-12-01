@@ -22,7 +22,7 @@ services:
       - picare-network
 
   picare-hub-server:
-    image: ghcr.io/tritruong666/picare-hub-server:latest
+    image: ${PICARE_HUB_SERVER_IMAGE:-ghcr.io/tritruong666/picare-hub-server:latest}
     container_name: picare-hub-server
     restart: always
     env_file:
@@ -51,7 +51,7 @@ services:
       - web_network
 
   picare-storage-small-worker:
-    image: ghcr.io/tritruong666/picare-hub-server:latest
+    image: ${PICARE_HUB_SERVER_IMAGE:-ghcr.io/tritruong666/picare-hub-server:latest}
     container_name: picare-storage-small-worker
     restart: always
     command: ["node", "worker.js"]
@@ -69,7 +69,7 @@ services:
       - picare-network
 
   picare-storage-video-worker:
-    image: ghcr.io/tritruong666/picare-hub-server:latest
+    image: ${PICARE_HUB_SERVER_IMAGE:-ghcr.io/tritruong666/picare-hub-server:latest}
     container_name: picare-storage-video-worker
     restart: always
     command: ["node", "worker.js"]
@@ -84,7 +84,7 @@ services:
       - picare-network
 
   picare-storage-merge-worker:
-    image: ghcr.io/tritruong666/picare-hub-server:latest
+    image: ${PICARE_HUB_SERVER_IMAGE:-ghcr.io/tritruong666/picare-hub-server:latest}
     container_name: picare-storage-merge-worker
     restart: always
     command: ["node", "worker.js"]

@@ -114,6 +114,31 @@ class SSEPublisherService {
   }
 
   /**
+   * Publish a missed call event onto the shared Event Bus (`sse:missed_calls`)
+   * so `Picare-Office-Server` persists it into `user_notifications` and streams it
+   * into the unified Notification Center in real time.
+   *
+   * @param {object} payload
+   */
+  async publishMissedCallEvent(payload) {
+    if (!this.redis || !payload?.callId || !Array.isArray(payload.recipientUserIds) || payload.recipientUserIds.length === 0) {
+      return;
+    }
+    const envelope = {
+      event: "missed_call",
+      data: payload,
+      targetUserIds: payload.recipientUserIds.map(String).filter(Boolean),
+      timestamp: new Date().toISOString(),
+      source: config.app.name,
+    };
+    try {
+      await this.redis.publish("sse:missed_calls", JSON.stringify(envelope));
+    } catch (err) {
+      console.error("[SSE-PUBLISHER] Failed to publish missed_call event:", err.message);
+    }
+  }
+
+  /**
    * Publish a global event to all connected clients across all servers
    * @param {string} eventType
    * @param {any} data

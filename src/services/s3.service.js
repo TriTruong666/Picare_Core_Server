@@ -291,6 +291,186 @@ class S3Service {
     return getSignedUrl(s3Client, command, { expiresIn });
   }
 
+  /**
+   * Tạo presigned PUT URL + object key chuẩn để client upload trực tiếp lên S3
+   * không đi qua RAM của Office/Core server.
+   */
+  async createPresignedDirectUpload({
+    originalName,
+    mimeType,
+    folder = "uploads",
+    expiresIn = 900,
+  }) {
+    const safeName =
+      String(originalName || "upload.bin").trim().slice(0, 512) || "upload.bin";
+    const safeFolder =
+      String(folder || "uploads")
+        .trim()
+        .replace(/^\/+|\/+$/g, "")
+        .replace(/\.\./g, "") || "uploads";
+    const resolvedMimeType = resolveMimeType(mimeType, safeName);
+    const boundedExpiresIn = Math.max(
+      60,
+      Math.min(3600, Number(expiresIn) || 900),
+    );
+    const key = this.buildKey(safeFolder, safeName);
+    const uploadUrl = await this.getPresignedUploadUrl(
+      key,
+      resolvedMimeType,
+      boundedExpiresIn,
+    );
+    const s3Url = `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;
+
+    return {
+      key,
+      uploadUrl,
+      resolvedMimeType,
+      expiresIn: boundedExpiresIn,
+      s3Url,
+    };
+  }
+
+  /**
+   * Xác thực object đã được upload trực tiếp lên S3 bằng HeadObject
+   * và đồng bộ record vào bảng s3_assets + s3_folders (idempotent).
+   */
+  async registerDirectUpload({
+    key,
+    originalName,
+    mimeType,
+    folder = "uploads",
+    clientId = null,
+    userId = null,
+    uploadedBy = null,
+    description = null,
+    visibility = AssetVisibility.PRIVATE,
+    maxAllowedBytes = 0,
+  }) {
+    const normalizedKey = String(key || "").trim().replace(/^\/+/, "");
+    if (!normalizedKey || normalizedKey.includes("..")) {
+      throw new BadRequestException("S3 object key không hợp lệ");
+    }
+
+    const existingAsset = await S3Asset.findOne({
+      where: { s3Key: normalizedKey, s3Bucket: BUCKET },
+    });
+    if (existingAsset) {
+      return {
+        key: existingAsset.s3Key,
+        url: existingAsset.s3Url,
+        etag: existingAsset.etag || "",
+        fileSize: Number(existingAsset.fileSize) || 0,
+        mimeType: existingAsset.mimeType,
+        record: existingAsset,
+        reused: true,
+      };
+    }
+
+    let metadata;
+    try {
+      metadata = await this.getMetadata(normalizedKey);
+    } catch (err) {
+      if (err?.name === "NotFound" || err?.$metadata?.httpStatusCode === 404) {
+        throw new NotFoundException(
+          "Tệp chưa tồn tại trên S3 hoặc đã hết hạn tải lên",
+        );
+      }
+      throw err;
+    }
+
+    const actualSize = Number(metadata.contentLength) || 0;
+    if (actualSize <= 0) {
+      await this.delete(normalizedKey).catch(() => {});
+      throw new BadRequestException("Tệp tải lên rỗng (0 byte)");
+    }
+
+    if (maxAllowedBytes > 0 && actualSize > maxAllowedBytes) {
+      await this.delete(normalizedKey).catch(() => {});
+      const maxMb = Math.round((maxAllowedBytes / (1024 * 1024)) * 10) / 10;
+      throw new BadRequestException(
+        `Dung lượng tệp thực tế vượt quá giới hạn cho phép (${maxMb} MB)`,
+      );
+    }
+
+    const safeName = String(
+      originalName || path.basename(normalizedKey) || "upload.bin",
+    )
+      .trim()
+      .slice(0, 512);
+    const resolvedMimeType = resolveMimeType(
+      mimeType || metadata.contentType,
+      safeName,
+    );
+    const url = `https://${BUCKET}.s3.${REGION}.amazonaws.com/${normalizedKey}`;
+    const etag = metadata.etag || null;
+
+    const derivedFolder =
+      String(folder || "").trim().replace(/^\/+|\/+$/g, "") ||
+      normalizedKey.split("/").slice(0, -1).join("/") ||
+      "uploads";
+    let folderId = null;
+    if (derivedFolder) {
+      const [folderRecord] = await S3Folder.findOrCreate({
+        where: { name: derivedFolder },
+        defaults: {
+          name: derivedFolder,
+          description: `Auto-created folder for ${derivedFolder}`,
+        },
+      });
+      folderId = folderRecord.folderId;
+    }
+
+    try {
+      const record = await S3Asset.create({
+        clientId,
+        userId,
+        s3Key: normalizedKey,
+        s3Url: url,
+        s3Bucket: BUCKET,
+        s3Region: REGION,
+        etag,
+        originalName: safeName,
+        mimeType: resolvedMimeType,
+        fileSize: actualSize,
+        visibility:
+          visibility === AssetVisibility.PUBLIC
+            ? AssetVisibility.PUBLIC
+            : AssetVisibility.PRIVATE,
+        folderId,
+        uploadedBy,
+        description,
+      });
+
+      return {
+        key: normalizedKey,
+        url,
+        etag: etag || "",
+        fileSize: actualSize,
+        mimeType: resolvedMimeType,
+        record,
+        reused: false,
+      };
+    } catch (error) {
+      if (error?.name === "SequelizeUniqueConstraintError") {
+        const raced = await S3Asset.findOne({
+          where: { s3Key: normalizedKey, s3Bucket: BUCKET },
+        });
+        if (raced) {
+          return {
+            key: raced.s3Key,
+            url: raced.s3Url,
+            etag: raced.etag || "",
+            fileSize: Number(raced.fileSize) || actualSize,
+            mimeType: raced.mimeType,
+            record: raced,
+            reused: true,
+          };
+        }
+      }
+      throw error;
+    }
+  }
+
   // ─── DELETE ──────────────────────────────────────────────────────────────────
 
   /**
