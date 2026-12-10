@@ -1,7 +1,18 @@
 const express = require("express");
 const router = express.Router();
 const AuthController = require("../controllers/auth.controller");
+const SecurityController = require("../controllers/security.controller");
 const { protect } = require("../middlewares/auth.middleware");
+const {
+  updateBiometricSchema,
+  sessionIdParamSchema,
+  twoFactorSetupSchema,
+  twoFactorEnableSchema,
+  twoFactorDisableSchema,
+  twoFactorRegenerateSchema,
+  verifyLoginTwoFactorSchema,
+  securityLogsQuerySchema,
+} = require("../schemas/settings.schema");
 const {
   loginSchema,
   registerSchema,
@@ -286,6 +297,68 @@ router.post(
   "/forgot-password/reset",
   resetPasswordSchema,
   AuthController.resetPassword,
+);
+
+// ===== Login 2FA Verification (Optional 2FA Step 2) =====
+router.post(
+  "/login/verify-2fa",
+  verifyLoginTwoFactorSchema,
+  SecurityController.verifyLoginTwoFactor,
+);
+
+// ===== Device & Session Management =====
+router.get("/sessions", protect, SecurityController.listSessions);
+router.patch(
+  "/sessions/current/biometric",
+  protect,
+  updateBiometricSchema,
+  SecurityController.updateCurrentBiometric,
+);
+router.delete(
+  "/sessions/others",
+  protect,
+  SecurityController.revokeOtherSessions,
+);
+router.delete(
+  "/sessions/:sessionId",
+  protect,
+  sessionIdParamSchema,
+  SecurityController.revokeSession,
+);
+
+// ===== Two-Factor Authentication (TOTP + 8 Backup Recovery Codes) =====
+router.get("/2fa/status", protect, SecurityController.getTwoFactorStatus);
+router.post(
+  "/2fa/setup",
+  protect,
+  twoFactorSetupSchema,
+  SecurityController.setupTwoFactor,
+);
+router.post(
+  "/2fa/enable",
+  protect,
+  twoFactorEnableSchema,
+  SecurityController.enableTwoFactor,
+);
+router.post(
+  "/2fa/disable",
+  protect,
+  twoFactorDisableSchema,
+  SecurityController.disableTwoFactor,
+);
+router.post(
+  "/2fa/recovery-codes/regenerate",
+  protect,
+  twoFactorRegenerateSchema,
+  SecurityController.regenerateRecoveryCodes,
+);
+
+// ===== Security Activity Audit Logs =====
+router.get(
+  "/security-logs",
+  protect,
+  securityLogsQuerySchema,
+  SecurityController.listSecurityLogs,
 );
 
 module.exports = router;
