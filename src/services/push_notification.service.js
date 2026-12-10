@@ -3,7 +3,43 @@
 const { Op } = require("sequelize");
 const UserPushToken = require("../models/user_push_token.model");
 const VoipPushService = require("./voip_push.service");
+const { isWithinQuietHours } = require("../common/constants/settings.constants");
 const { toPublicConversationId } = require("../common/chat_constants");
+
+/**
+ * Pure decision helper evaluating whether a user's notification settings permit a chat push
+ * and whether lock-screen preview / sound should be suppressed.
+ */
+function evaluateChatPushPreference(
+  settings,
+  { isGroup = false, isMentioned = false, now = new Date() } = {},
+) {
+  const notif = settings?.notificationPreferences;
+  if (!notif) {
+    return { allowed: true, hidePreview: false, soundEnabled: true };
+  }
+  if (notif.pushEnabled === false) {
+    return { allowed: false, hidePreview: false, soundEnabled: false };
+  }
+  if (isWithinQuietHours(notif.quietHours, now)) {
+    return { allowed: false, hidePreview: false, soundEnabled: false };
+  }
+  const channels = notif.channels || {};
+  if (!isGroup && channels.chatDirect === false) {
+    return { allowed: false, hidePreview: false, soundEnabled: false };
+  }
+  if (isGroup && channels.chatGroup === false) {
+    return { allowed: false, hidePreview: false, soundEnabled: false };
+  }
+  if (isGroup && channels.chatMentionsOnlyInGroup === true && !isMentioned) {
+    return { allowed: false, hidePreview: false, soundEnabled: false };
+  }
+  return {
+    allowed: true,
+    hidePreview: notif.showMessagePreview === false,
+    soundEnabled: notif.soundEnabled !== false,
+  };
+}
 
 const EXPO_PUSH_ENDPOINT = "https://exp.host/--/api/v2/push/send";
 const EXPO_PUSH_BATCH_SIZE = 100;
@@ -273,7 +309,22 @@ class PushNotificationService {
         return { apns: 0, fcm: 0, expo: 0 };
       }
 
-      const tokens = await this.listUserVoipTokens(targetUserIds);
+      // Respect user push / incomingCalls preferences
+      const UserSettingsService = require("./user_settings.service");
+      const settingsMap =
+        await UserSettingsService.getEffectiveSettingsBatch(targetUserIds);
+      const allowedCalleeIds = targetUserIds.filter((uid) => {
+        const notif = settingsMap.get(uid)?.notificationPreferences;
+        if (!notif) return true;
+        if (notif.pushEnabled === false) return false;
+        if (notif.channels?.incomingCalls === false) return false;
+        return true;
+      });
+      if (allowedCalleeIds.length === 0) {
+        return { apns: 0, fcm: 0, expo: 0 };
+      }
+
+      const tokens = await this.listUserVoipTokens(allowedCalleeIds);
       if (tokens.length === 0) {
         return { apns: 0, fcm: 0, expo: 0 };
       }
@@ -434,9 +485,46 @@ class PushNotificationService {
 
       if (recipientUserIds.length === 0) return;
 
+      const isGroup = conversation.type === "group";
+      const rawMentions = Array.isArray(message.metadata?.mentions)
+        ? message.metadata.mentions
+        : [];
+      const mentionedIds = new Set(
+        rawMentions
+          .map((m) => (typeof m === "string" ? m : m?.userId || m?.id))
+          .filter(Boolean)
+          .map(String),
+      );
+      const mentionsEveryone =
+        mentionedIds.has("all") ||
+        mentionedIds.has("@all") ||
+        (typeof message.content === "string" &&
+          /@all\b/i.test(message.content));
+
+      const UserSettingsService = require("./user_settings.service");
+      const settingsMap =
+        await UserSettingsService.getEffectiveSettingsBatch(recipientUserIds);
+      const now = new Date();
+      const decisionByUser = new Map();
+      const allowedRecipientIds = [];
+
+      for (const uid of recipientUserIds) {
+        const decision = evaluateChatPushPreference(settingsMap.get(uid), {
+          isGroup,
+          isMentioned: mentionsEveryone || mentionedIds.has(uid),
+          now,
+        });
+        if (decision.allowed) {
+          decisionByUser.set(uid, decision);
+          allowedRecipientIds.push(uid);
+        }
+      }
+
+      if (allowedRecipientIds.length === 0) return;
+
       const tokens = await UserPushToken.findAll({
         where: {
-          userId: { [Op.in]: recipientUserIds },
+          userId: { [Op.in]: allowedRecipientIds },
           isActive: true,
           tokenType: { [Op.ne]: "apns_voip" },
         },
@@ -447,13 +535,12 @@ class PushNotificationService {
 
       const publicConvId = toPublicConversationId(conversation.id);
       const threadId = `picare:chat:${publicConvId}`;
-      const isGroup = conversation.type === "group";
       const senderName =
         String(message.sender?.name || "").trim() || "Đồng nghiệp Picare";
       const groupName = isGroup
         ? String(conversation.name || "").trim() || "Nhóm trò chuyện"
         : null;
-      const body = buildChatPushPreview(message, conversation);
+      const defaultBody = buildChatPushPreview(message, conversation);
 
       const expoMessages = [];
       const directApnsTokens = [];
@@ -481,6 +568,14 @@ class PushNotificationService {
             continue;
           }
         }
+        const userDecision = decisionByUser.get(String(row.userId)) || {
+          hidePreview: false,
+          soundEnabled: true,
+        };
+        const resolvedBody = userDecision.hidePreview
+          ? "Bạn có tin nhắn mới"
+          : defaultBody;
+
         if (row.tokenType === "expo") {
           expoMessages.push({
             tokenId: row.id,
@@ -488,12 +583,18 @@ class PushNotificationService {
               to: row.token,
               title: senderName,
               ...(groupName ? { subtitle: groupName } : {}),
-              body,
-              sound:
-                row.platform === "ios"
-                  ? "chat_notification_sound_mobile.wav"
-                  : "default",
-              channelId: "picare_chat_messages_v2",
+              body: resolvedBody,
+              ...(userDecision.soundEnabled
+                ? {
+                    sound:
+                      row.platform === "ios"
+                        ? "chat_notification_sound_mobile.wav"
+                        : "default",
+                  }
+                : {}),
+              channelId: userDecision.soundEnabled
+                ? "picare_chat_messages_v2"
+                : "picare_chat_silent_v2",
               categoryId: "PICARE_CHAT_MESSAGE",
               priority: "high",
               mutableContent: true,
@@ -506,6 +607,7 @@ class PushNotificationService {
                 isGroup: isGroup ? "1" : "0",
                 groupName: groupName || "",
                 messageId: String(message.id || ""),
+                hidePreview: userDecision.hidePreview ? "1" : "0",
               },
             },
           });
@@ -798,3 +900,4 @@ class PushNotificationService {
 
 module.exports = PushNotificationService;
 module.exports.formatNotificationBody = formatNotificationBody;
+module.exports.evaluateChatPushPreference = evaluateChatPushPreference;
