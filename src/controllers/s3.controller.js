@@ -307,6 +307,11 @@ class S3Controller {
 
       const presignedUrl = await S3Service.getPresignedUrl(key, expiresIn);
 
+      // Cho phép trình duyệt/mobile cache 302 redirect (ngắn hơn thời hạn presigned URL) để tránh
+      // bắn lặp Auth + ký URL lại trên mọi lần cuộn danh sách / hiển thị avatar.
+      const maxAgeSec = Math.max(60, Math.min(1200, Math.floor(expiresIn * 0.5)));
+      res.set("Cache-Control", `private, max-age=${maxAgeSec}`);
+
       // Redirect 302 tới S3
       return res.redirect(presignedUrl);
     } catch (error) {

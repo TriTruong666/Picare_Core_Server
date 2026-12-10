@@ -71,6 +71,16 @@ module.exports = {
           code: grpc.status.INVALID_ARGUMENT,
           details: "Email người nhận không hợp lệ",
         });
+      if (
+        request.encryptedJoinKey &&
+        !/^PIC-EMP-[A-Za-z0-9_-]{32,512}$/.test(
+          String(request.encryptedJoinKey).trim(),
+        )
+      )
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          details: "Mã khóa kích hoạt nhân sự không hợp lệ",
+        });
       const result = await MailService.sendOfficeInvitationMail(request);
       if (!result.accepted?.length || result.rejected?.length)
         throw new Error("Máy chủ mail không chấp nhận người nhận");
@@ -187,6 +197,78 @@ module.exports = {
       callback({
         code: grpc.status.INTERNAL,
         details: error.message || "Không gửi được thư mời phỏng vấn",
+      });
+    }
+  },
+  async sendInternInvitationMail(call, callback) {
+    try {
+      const { timingSafeEqual } = require("node:crypto");
+      const expected = Buffer.from(
+        process.env.GRPC_OFFICE_MAIL_SERVICE_TOKEN || "",
+      );
+      const provided = Buffer.from(
+        String(call.metadata?.get("x-service-token")?.[0] || ""),
+      );
+      if (
+        !expected.length ||
+        expected.length !== provided.length ||
+        !timingSafeEqual(expected, provided)
+      ) {
+        return callback({
+          code: grpc.status.UNAUTHENTICATED,
+          details: "Office mail service token không hợp lệ",
+        });
+      }
+
+      const request = call.request || {};
+      const requiredFields = [
+        "to",
+        "recipientName",
+        "departmentName",
+        "accountEmail",
+        "tempPassword",
+        "encryptedJoinKey",
+        "expiresAt",
+      ];
+      const missing = requiredFields.filter(
+        (field) => !String(request[field] || "").trim(),
+      );
+      if (missing.length > 0) {
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          details: `Thiếu thông tin thư mời Thực tập sinh: ${missing.join(", ")}`,
+        });
+      }
+      if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(String(request.to).trim())) {
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          details: "Email Thực tập sinh không hợp lệ",
+        });
+      }
+      if (
+        !Number.isFinite(Date.parse(request.expiresAt)) ||
+        Date.parse(request.expiresAt) <= Date.now()
+      ) {
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          details: "Thời hạn mã khoá kích hoạt không hợp lệ",
+        });
+      }
+
+      const result = await MailService.sendInternInvitationMail(request);
+      if (!result.accepted?.length || result.rejected?.length) {
+        throw new Error("Máy chủ mail không chấp nhận địa chỉ người nhận");
+      }
+
+      callback(null, {
+        success: true,
+        message: "Đã gửi thư mời Thực tập sinh thành công",
+        messageId: result.messageId || "",
+      });
+    } catch (error) {
+      callback({
+        code: grpc.status.INTERNAL,
+        details: error.message || "Không gửi được thư mời Thực tập sinh",
       });
     }
   },
