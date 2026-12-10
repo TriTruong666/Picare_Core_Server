@@ -509,9 +509,17 @@ class CallService {
         return;
       }
       const initiator = session.participants?.[session.initiatorId];
-      const joinedCount = Object.values(session.participants || {}).filter(
-        (p) => Boolean(p.joinedAt),
-      ).length;
+      const isLive = status === "active" || status === "ringing";
+      const allParticipants = Object.values(session.participants || {});
+      const joinedCount = isLive
+        ? allParticipants.filter(
+            (p) => p.status === "joined" || p.status === "reconnecting",
+          ).length
+        : allParticipants.filter((p) => Boolean(p.joinedAt)).length;
+      const recipientIds =
+        Array.isArray(allUserIds) && allUserIds.length > 0
+          ? allUserIds
+          : Object.keys(session.participants || {});
 
       ChatService.createCallLogMessage(
         session.dbConversationId,
@@ -523,14 +531,14 @@ class CallService {
           endReason: reason || null,
           initiatorId: session.initiatorId,
           initiatorName: initiator?.name || "Thành viên Picare",
-          durationSeconds,
+          durationSeconds: Number(durationSeconds || 0),
           joinedCount,
-          participantCount: allUserIds.length,
+          participantCount: recipientIds.length,
           startedAt: session.startedAt,
           answeredAt: session.answeredAt || null,
-          endedAt: session.endedAt,
+          endedAt: isLive ? null : session.endedAt,
         },
-        allUserIds,
+        recipientIds,
       ).catch((err) => {
         console.warn("[CALL]: Failed to persist call log chat message:", err?.message || err);
       });
@@ -634,12 +642,6 @@ class CallService {
       await this._loadConversationParticipants(conversationId, initiatorId);
 
     const scope = conversation.type === "group" ? "group" : "private";
-    const maxParticipants = this.config.maxGroupParticipants || 16;
-    if (scope === "group" && members.length > maxParticipants) {
-      throw new BadRequestException(
-        ErrorCodes.CALL_MAX_PARTICIPANTS_REACHED(maxParticipants),
-      );
-    }
 
     const avatarOverrides =
       participantAvatars && typeof participantAvatars === "object"
@@ -740,7 +742,7 @@ class CallService {
             joinedExisting: true,
           };
         }
-        if (myPart) {
+        if (myPart || existing.scope === "group") {
           const accepted = await this.acceptCall({
             callId: existing.callId,
             userId: initiatorId,
@@ -814,6 +816,16 @@ class CallService {
     // Trigger remote push / future VoIP hook non-blocking for offline callees
     this.notifyIncomingPushAsync(initialSession, ringingCalleeIds);
 
+    // Messenger-style realtime group call card: immediately emit live "Đang có cuộc gọi nhóm" card in chat
+    if (scope === "group") {
+      this.emitCallLogMessageAsync(initialSession, {
+        status: "active",
+        reason: null,
+        durationSeconds: 0,
+        allUserIds: Object.keys(initialSession.participants),
+      });
+    }
+
     return {
       call: this.toPublicSession(initialSession, initiatorId),
       media: this.buildMediaGrant(initialSession, initiatorId),
@@ -859,9 +871,59 @@ class CallService {
         throw new ConflictException(ErrorCodes.CALL_ALREADY_ENDED);
       }
 
-      const participant = session.participants?.[userId];
+      let participant = session.participants?.[userId];
+      if (!participant && session.scope === "group") {
+        // Allow any active group conversation member to join via the realtime chat card
+        const membership = await ConversationMember.findOne({
+          where: {
+            conversationId: session.dbConversationId,
+            userId,
+            leftAt: null,
+          },
+          attributes: ["userId", "nickname"],
+          include: [
+            {
+              model: User,
+              as: "user",
+              attributes: ["userId", "name", "email"],
+              required: false,
+            },
+          ],
+        });
+        if (membership) {
+          participant = {
+            userId,
+            name: membership.nickname || membership.user?.name || "Thành viên Picare",
+            email: membership.user?.email || null,
+            avatarUrl: null,
+            role: "callee",
+            status: "ringing",
+            isMuted: false,
+            isCameraOn: false,
+            deviceId: null,
+            joinedAt: null,
+            leftAt: null,
+          };
+          session.participants[userId] = participant;
+        }
+      }
       if (!participant) {
         throw new ForbiddenException(ErrorCodes.CALL_NOT_PARTICIPANT);
+      }
+
+      // Enforce max simultaneous joined participants (4x4 = 16) for group calls
+      const maxParticipants = this.config.maxGroupParticipants || 16;
+      const alreadyJoined =
+        participant.status === "joined" || participant.status === "reconnecting";
+      if (session.scope === "group" && !alreadyJoined) {
+        const currentJoinedCount = Object.values(session.participants || {}).filter(
+          (p) => p.status === "joined" || p.status === "reconnecting",
+        ).length;
+        if (currentJoinedCount >= maxParticipants) {
+          throw new BadRequestException(
+            ErrorCodes.CALL_MAX_PARTICIPANTS_REACHED(maxParticipants),
+          );
+        }
       }
 
       // Ensure this user is not actively locked in a DIFFERENT call
@@ -919,6 +981,15 @@ class CallService {
         conversationId: session.conversationId,
         answeredOnDeviceId: deviceId,
       });
+
+      if (session.scope === "group") {
+        this.emitCallLogMessageAsync(session, {
+          status: "active",
+          reason: null,
+          durationSeconds: 0,
+          allUserIds,
+        });
+      }
 
       return {
         call: this.toPublicSession(session, userId),
@@ -1065,8 +1136,9 @@ class CallService {
 
       await this.writeSession(session);
       const publicCall = this.toPublicSession(session);
+      const allUserIds = Object.keys(session.participants);
       socketService.emitToUsers(
-        Object.keys(session.participants),
+        allUserIds,
         "call:participant_left",
         {
           callId,
@@ -1075,6 +1147,15 @@ class CallService {
           call: publicCall,
         },
       );
+
+      if (session.scope === "group") {
+        this.emitCallLogMessageAsync(session, {
+          status: "active",
+          reason: null,
+          durationSeconds: 0,
+          allUserIds,
+        });
+      }
 
       return { ended: false, call: this.toPublicSession(session, userId) };
     });
@@ -1100,6 +1181,7 @@ class CallService {
         throw new ForbiddenException(ErrorCodes.CALL_NOT_PARTICIPANT);
       }
 
+      const prevMediaType = session.mediaType;
       if (typeof isMuted === "boolean") {
         participant.isMuted = isMuted;
       }
@@ -1115,9 +1197,10 @@ class CallService {
 
       await this.writeSession(session);
       const publicCall = this.toPublicSession(session);
+      const allUserIds = Object.keys(session.participants);
 
       socketService.emitToUsers(
-        Object.keys(session.participants),
+        allUserIds,
         "call:participant_updated",
         {
           callId,
@@ -1129,6 +1212,15 @@ class CallService {
           call: publicCall,
         },
       );
+
+      if (session.scope === "group" && prevMediaType !== session.mediaType) {
+        this.emitCallLogMessageAsync(session, {
+          status: "active",
+          reason: null,
+          durationSeconds: 0,
+          allUserIds,
+        });
+      }
 
       return { call: this.toPublicSession(session, userId) };
     });

@@ -27,11 +27,18 @@ const {
   ConflictException,
 } = require("../common/exceptions/BaseException");
 const ErrorCodes = require("../common/exceptions/error_codes");
+const { UserRoles } = require("../common/enum/role.enum");
+const { USER_STATUS } = require("../common/enum/user.enum");
 const {
   PICARE_GROUP_PUBLIC_ID,
   PICARE_GROUP_DB_ID,
   PICARE_GROUP_NAME,
   PICARE_GROUP_DESCRIPTION,
+  PICARE_INTERN_GROUP_PUBLIC_ID,
+  PICARE_INTERN_GROUP_DB_ID,
+  PICARE_INTERN_GROUP_NAME,
+  PICARE_INTERN_GROUP_DESCRIPTION,
+  PICARE_INTERN_GROUP_CONTEXT_TYPE,
   PERSONAL_SPACE_CONTEXT_TYPE,
   PERSONAL_SPACE_NAME,
   PERSONAL_SPACE_DESCRIPTION,
@@ -60,8 +67,52 @@ class ChatService {
     );
   }
 
+  static _isInternRole(role) {
+    return String(role || "").trim().toLowerCase() === UserRoles.INTERN;
+  }
+
+  static async _resolveUserRole(userId, providedRole = null) {
+    if (providedRole) {
+      return String(providedRole).trim().toLowerCase();
+    }
+    if (!userId) return "";
+    const record = await User.findOne({
+      where: { userId: String(userId).trim() },
+      attributes: ["userId", "role", "status"],
+    });
+    return String(record?.role || "").trim().toLowerCase();
+  }
+
+  static async _assertInternChatAccessAllowed(
+    conversationId,
+    conversation,
+    userId,
+    providedRole = null,
+  ) {
+    const resolvedId = this.resolveDbConversationId(conversationId);
+    const isPicareGroup = resolvedId === PICARE_GROUP_DB_ID;
+    const isPersonalSpace = Boolean(
+      conversation && this.isPersonalSpaceConversation(conversation),
+    );
+    if (!isPicareGroup && !isPersonalSpace) return;
+
+    const roleLower = await this._resolveUserRole(userId, providedRole);
+    if (!this._isInternRole(roleLower)) return;
+
+    if (isPicareGroup) {
+      throw new ForbiddenException(
+        "Thực tập sinh không có quyền truy cập nhóm nội bộ Đại gia đình - Picare Group",
+      );
+    }
+    if (isPersonalSpace) {
+      throw new ForbiddenException(
+        "Thực tập sinh không được sử dụng Không gian của bạn",
+      );
+    }
+  }
+
   /**
-   * Đảm bảo mỗi user đều có phòng chat lưu trữ cá nhân riêng ("Không gian của bạn" - My Documents).
+   * Đảm bảo mỗi user (TRỪ Thực tập sinh) đều có phòng chat lưu trữ cá nhân riêng ("Không gian của bạn").
    * Mỗi phòng gắn contextType = "PERSONAL_SPACE", contextId = userId, chỉ có 1 thành viên duy nhất là chính user đó.
    */
   static async ensurePersonalSpace(userId) {
@@ -77,6 +128,14 @@ class ChatService {
     }
 
     const promise = (async () => {
+      const userRecord = await User.findOne({
+        where: { userId: normalizedUserId },
+        attributes: ["userId", "role"],
+      });
+      if (!userRecord?.userId || this._isInternRole(userRecord.role)) {
+        return null;
+      }
+
       let conv = await Conversation.findOne({
         where: {
           contextType: PERSONAL_SPACE_CONTEXT_TYPE,
@@ -86,11 +145,6 @@ class ChatService {
       });
 
       if (!conv) {
-        const userRecord = await User.findOne({
-          where: { userId: normalizedUserId },
-          attributes: ["userId"],
-        });
-        if (!userRecord?.userId) return null;
 
         const conversationId = randomUUID();
         const { encryptedDek, dekVersion } =
@@ -238,6 +292,7 @@ class ChatService {
       const activeUsers = await User.findAll({
         where: {
           [Op.or]: [{ status: "ACTIVE" }, { status: null }],
+          role: { [Op.ne]: UserRoles.INTERN },
         },
         attributes: ["userId"],
       });
@@ -295,10 +350,23 @@ class ChatService {
   }
 
   /**
-   * Tự động thêm một thành viên vừa được tạo trong hệ thống vào "Đại gia đình - Picare Group"
+   * Tự động thêm một thành viên chính thức (KHÔNG áp dụng cho Thực tập sinh hoặc tài khoản chưa kích hoạt)
+   * vào "Đại gia đình - Picare Group"
    */
   static async addUserToPicareGroup(userId) {
     if (!userId) return null;
+    const userRecord = await User.findOne({
+      where: { userId: String(userId).trim() },
+      attributes: ["userId", "role", "status"],
+    });
+    if (
+      !userRecord ||
+      this._isInternRole(userRecord.role) ||
+      (userRecord.status && userRecord.status !== USER_STATUS.ACTIVE)
+    ) {
+      return null;
+    }
+
     const conv = await this.ensurePicareGroup();
     if (!conv) return null;
 
@@ -332,6 +400,358 @@ class ChatService {
       // Ignore secondary notification errors
     }
     return member;
+  }
+
+  /**
+   * Đảm bảo nhóm chat chính thức dành cho Thực tập sinh (picare_intern_group) tồn tại trong DB
+   * và tự động bao gồm: toàn bộ Thực tập sinh ACTIVE, Admin (Hệ Thống, role admin), HR (role hr),
+   * cùng các Leader phòng ban có Thực tập sinh (đồng bộ từ Office Server).
+   */
+  static async ensureInternGroup({ force = false, extraLeaderUserIds = [] } = {}) {
+    if (
+      this._internGroupBootstrapped &&
+      !force &&
+      (!Array.isArray(extraLeaderUserIds) || extraLeaderUserIds.length === 0)
+    ) {
+      return this._internGroupConv || null;
+    }
+    if (
+      this._ensureInternGroupPromise &&
+      !force &&
+      (!Array.isArray(extraLeaderUserIds) || extraLeaderUserIds.length === 0)
+    ) {
+      return this._ensureInternGroupPromise;
+    }
+
+    const runEnsure = async () => {
+      let conv = await Conversation.findByPk(PICARE_INTERN_GROUP_DB_ID);
+      if (!conv) {
+        const systemAdmin = await User.findOne({
+          where: { userId: SYSTEM_ADMIN_USER_ID },
+          attributes: ["userId"],
+        });
+        const firstAdmin =
+          systemAdmin ||
+          (await User.findOne({
+            where: { role: UserRoles.ADMIN },
+            order: [["id", "ASC"]],
+            attributes: ["userId"],
+          })) ||
+          (await User.findOne({
+            where: { role: UserRoles.HR },
+            order: [["id", "ASC"]],
+            attributes: ["userId"],
+          })) ||
+          (await User.findOne({
+            order: [["id", "ASC"]],
+            attributes: ["userId"],
+          }));
+
+        if (!firstAdmin?.userId) {
+          return null;
+        }
+
+        [conv] = await Conversation.findOrCreate({
+          where: { id: PICARE_INTERN_GROUP_DB_ID },
+          defaults: {
+            id: PICARE_INTERN_GROUP_DB_ID,
+            type: "group",
+            name: PICARE_INTERN_GROUP_NAME,
+            description: PICARE_INTERN_GROUP_DESCRIPTION,
+            createdBy: firstAdmin.userId,
+            scopeSystem: "CORE",
+            companyId: null,
+            contextType: PICARE_INTERN_GROUP_CONTEXT_TYPE,
+            contextId: PICARE_INTERN_GROUP_PUBLIC_ID,
+          },
+        });
+      } else if (
+        conv.contextType !== PICARE_INTERN_GROUP_CONTEXT_TYPE ||
+        conv.contextId !== PICARE_INTERN_GROUP_PUBLIC_ID
+      ) {
+        await conv.update({
+          name: PICARE_INTERN_GROUP_NAME,
+          description: PICARE_INTERN_GROUP_DESCRIPTION,
+          contextType: PICARE_INTERN_GROUP_CONTEXT_TYPE,
+          contextId: PICARE_INTERN_GROUP_PUBLIC_ID,
+        });
+      }
+
+      await this._getOrEnsureConversationDek(conv);
+
+      const cleanExtraLeaders = [
+        ...new Set(
+          (Array.isArray(extraLeaderUserIds) ? extraLeaderUserIds : [])
+            .map((uid) => String(uid || "").trim())
+            .filter(Boolean),
+        ),
+      ];
+
+      const eligibleUsers = await User.findAll({
+        where: {
+          [Op.or]: [{ status: USER_STATUS.ACTIVE }, { status: null }],
+          [Op.and]: [
+            {
+              [Op.or]: [
+                { role: { [Op.in]: [UserRoles.INTERN, UserRoles.ADMIN, UserRoles.HR] } },
+                { userId: SYSTEM_ADMIN_USER_ID },
+                ...(cleanExtraLeaders.length > 0
+                  ? [{ userId: { [Op.in]: cleanExtraLeaders } }]
+                  : []),
+              ],
+            },
+          ],
+        },
+        attributes: ["userId", "role"],
+      });
+
+      const existingMembers = await ConversationMember.findAll({
+        where: { conversationId: PICARE_INTERN_GROUP_DB_ID },
+        attributes: ["id", "userId", "leftAt", "hiddenAt"],
+      });
+      const existingMap = new Map(existingMembers.map((m) => [m.userId, m]));
+      const now = new Date();
+      const missingEntries = [];
+      const restoreIds = [];
+
+      for (const u of eligibleUsers) {
+        if (!u?.userId) continue;
+        const existing = existingMap.get(u.userId);
+        if (!existing) {
+          const roleLower = String(u.role || "").toLowerCase();
+          const memberRole =
+            u.userId === conv.createdBy
+              ? "owner"
+              : roleLower === UserRoles.ADMIN || roleLower === UserRoles.HR
+                ? "admin"
+                : "member";
+          missingEntries.push({
+            conversationId: PICARE_INTERN_GROUP_DB_ID,
+            userId: u.userId,
+            role: memberRole,
+            unreadCount: 0,
+            mentionCount: 0,
+            joinedAt: now,
+          });
+        } else if (existing.leftAt || existing.hiddenAt) {
+          restoreIds.push(u.userId);
+        }
+      }
+
+      if (missingEntries.length > 0) {
+        await ConversationMember.bulkCreate(missingEntries, {
+          ignoreDuplicates: true,
+        });
+      }
+      if (restoreIds.length > 0) {
+        await ConversationMember.update(
+          { leftAt: null, hiddenAt: null },
+          {
+            where: {
+              conversationId: PICARE_INTERN_GROUP_DB_ID,
+              userId: { [Op.in]: restoreIds },
+            },
+          },
+        );
+      }
+
+      const newlyJoinedIds = [
+        ...missingEntries.map((entry) => entry.userId),
+        ...restoreIds,
+      ];
+      if (newlyJoinedIds.length > 0) {
+        socketService.addUsersToConversationRoom(
+          newlyJoinedIds,
+          PICARE_INTERN_GROUP_PUBLIC_ID,
+        );
+      }
+
+      if (!this._internGroupUserSet) {
+        this._internGroupUserSet = new Set();
+      }
+      for (const m of existingMembers) {
+        if (m.userId && !m.leftAt) this._internGroupUserSet.add(m.userId);
+      }
+      for (const uid of newlyJoinedIds) {
+        this._internGroupUserSet.add(uid);
+      }
+
+      this._internGroupConv = conv;
+      this._internGroupBootstrapped = true;
+      return conv;
+    };
+
+    const promise = runEnsure().finally(() => {
+      if (this._ensureInternGroupPromise === promise) {
+        this._ensureInternGroupPromise = null;
+      }
+    });
+    this._ensureInternGroupPromise = promise;
+    return promise;
+  }
+
+  /**
+   * Tự động thêm một thành viên hợp lệ (Thực tập sinh ACTIVE, Admin, HR, hoặc Leader phòng có thực tập)
+   * vào nhóm chính thức picare_intern_group.
+   */
+  static async addUserToInternGroup(userId) {
+    if (!userId) return null;
+    const normalizedUserId = String(userId).trim();
+    const userRecord = await User.findOne({
+      where: { userId: normalizedUserId },
+      attributes: ["userId", "role", "status"],
+    });
+    if (
+      !userRecord ||
+      (userRecord.status && userRecord.status !== USER_STATUS.ACTIVE)
+    ) {
+      return null;
+    }
+
+    const conv = await this.ensureInternGroup();
+    if (!conv) return null;
+
+    const existing = await ConversationMember.findOne({
+      where: { conversationId: PICARE_INTERN_GROUP_DB_ID, userId: normalizedUserId },
+    });
+
+    if (!this._internGroupUserSet) {
+      this._internGroupUserSet = new Set();
+    }
+    this._internGroupUserSet.add(normalizedUserId);
+
+    if (existing) {
+      if (existing.leftAt || existing.hiddenAt) {
+        await existing.update({ leftAt: null, hiddenAt: null });
+        socketService.addUsersToConversationRoom(
+          [normalizedUserId],
+          PICARE_INTERN_GROUP_PUBLIC_ID,
+        );
+      }
+      return existing;
+    }
+
+    const roleLower = String(userRecord.role || "").toLowerCase();
+    const memberRole =
+      normalizedUserId === conv.createdBy
+        ? "owner"
+        : roleLower === UserRoles.ADMIN || roleLower === UserRoles.HR
+          ? "admin"
+          : "member";
+
+    const member = await ConversationMember.create({
+      conversationId: PICARE_INTERN_GROUP_DB_ID,
+      userId: normalizedUserId,
+      role: memberRole,
+      unreadCount: 0,
+      mentionCount: 0,
+      joinedAt: new Date(),
+    });
+
+    socketService.addUsersToConversationRoom(
+      [normalizedUserId],
+      PICARE_INTERN_GROUP_PUBLIC_ID,
+    );
+    try {
+      const detail = await this.getConversationDetail(
+        PICARE_INTERN_GROUP_DB_ID,
+        normalizedUserId,
+      );
+      socketService.emitToUsers([normalizedUserId], "new_conversation", detail);
+    } catch (_err) {
+      // Ignore secondary notification errors
+    }
+    return member;
+  }
+
+  /**
+   * Đồng bộ thành viên cho nhóm picare_intern_group từ Picare Office Server
+   * (thêm Thực tập sinh mới kích hoạt, thêm Leader phòng ban có Thực tập sinh, gỡ user khi cần
+   * nhưng luôn bảo vệ Admin / HR / owner khỏi bị gỡ nhầm).
+   */
+  static async syncInternGroupMembers({
+    addUserIds = [],
+    removeUserIds = [],
+    leaderUserIds = [],
+  } = {}) {
+    const conv = await this.ensureInternGroup({
+      extraLeaderUserIds: leaderUserIds,
+    });
+    if (!conv) {
+      return {
+        conversationId: PICARE_INTERN_GROUP_PUBLIC_ID,
+        addedUserIds: [],
+        removedUserIds: [],
+      };
+    }
+
+    const toAdd = [
+      ...new Set(
+        [...(addUserIds || []), ...(leaderUserIds || [])]
+          .map((uid) => String(uid || "").trim())
+          .filter(Boolean),
+      ),
+    ];
+    const toRemove = [
+      ...new Set(
+        (removeUserIds || [])
+          .map((uid) => String(uid || "").trim())
+          .filter((uid) => uid && !toAdd.includes(uid)),
+      ),
+    ];
+
+    const addedUserIds = [];
+    for (const uid of toAdd) {
+      const before = await ConversationMember.findOne({
+        where: { conversationId: PICARE_INTERN_GROUP_DB_ID, userId: uid },
+      });
+      const member = await this.addUserToInternGroup(uid);
+      if (member && (!before || before.leftAt || before.hiddenAt)) {
+        addedUserIds.push(uid);
+      }
+    }
+
+    const removedUserIds = [];
+    if (toRemove.length > 0) {
+      const candidateUsers = await User.findAll({
+        where: { userId: { [Op.in]: toRemove } },
+        attributes: ["userId", "role"],
+      });
+      const protectedSet = new Set([conv.createdBy, SYSTEM_ADMIN_USER_ID]);
+      for (const u of candidateUsers) {
+        const r = String(u.role || "").toLowerCase();
+        if (r === UserRoles.ADMIN || r === UserRoles.HR) {
+          protectedSet.add(u.userId);
+        }
+      }
+
+      const removableIds = toRemove.filter((uid) => !protectedSet.has(uid));
+      if (removableIds.length > 0) {
+        const now = new Date();
+        const [affected] = await ConversationMember.update(
+          { leftAt: now },
+          {
+            where: {
+              conversationId: PICARE_INTERN_GROUP_DB_ID,
+              userId: { [Op.in]: removableIds },
+              leftAt: null,
+            },
+          },
+        );
+        if (affected > 0) {
+          for (const uid of removableIds) {
+            this._internGroupUserSet?.delete(uid);
+            removedUserIds.push(uid);
+          }
+        }
+      }
+    }
+
+    return {
+      conversationId: PICARE_INTERN_GROUP_PUBLIC_ID,
+      addedUserIds,
+      removedUserIds,
+    };
   }
   // =====================================
   // INTERNAL HELPERS (CRYPTO, HYDRATION & DEEP-LINK)
@@ -881,27 +1301,61 @@ class ChatService {
    * @param {Object} [options] - { scopeSystem, companyId, userRole }
    */
   static async getMyConversations(userId, options = {}) {
-    try {
-      await this.ensurePicareGroup();
-      if (userId && !this._picareGroupUserSet?.has(userId)) {
-        await this.addUserToPicareGroup(userId);
-      }
-    } catch (err) {
-      console.warn(
-        "[ChatService.getMyConversations] ensurePicareGroup warning:",
-        err?.message || err,
-      );
-    }
+    const roleLower = await this._resolveUserRole(userId, options.userRole);
+    const isIntern = this._isInternRole(roleLower);
 
-    try {
-      if (userId && !this._personalSpaceUserSet?.has(String(userId).trim())) {
-        await this.ensurePersonalSpace(userId);
+    if (isIntern) {
+      try {
+        await this.ensureInternGroup();
+        if (userId && !this._internGroupUserSet?.has(userId)) {
+          await this.addUserToInternGroup(userId);
+        }
+      } catch (err) {
+        console.warn(
+          "[ChatService.getMyConversations] ensureInternGroup warning:",
+          err?.message || err,
+        );
       }
-    } catch (err) {
-      console.warn(
-        "[ChatService.getMyConversations] ensurePersonalSpace warning:",
-        err?.message || err,
-      );
+    } else {
+      try {
+        await this.ensurePicareGroup();
+        if (userId && !this._picareGroupUserSet?.has(userId)) {
+          await this.addUserToPicareGroup(userId);
+        }
+      } catch (err) {
+        console.warn(
+          "[ChatService.getMyConversations] ensurePicareGroup warning:",
+          err?.message || err,
+        );
+      }
+
+      if (roleLower === UserRoles.ADMIN || roleLower === UserRoles.HR) {
+        try {
+          await this.ensureInternGroup();
+          if (userId && !this._internGroupUserSet?.has(userId)) {
+            await this.addUserToInternGroup(userId);
+          }
+        } catch (err) {
+          console.warn(
+            "[ChatService.getMyConversations] ensureInternGroup (HR/Admin) warning:",
+            err?.message || err,
+          );
+        }
+      }
+
+      try {
+        if (
+          userId &&
+          !this._personalSpaceUserSet?.has(String(userId).trim())
+        ) {
+          await this.ensurePersonalSpace(userId);
+        }
+      } catch (err) {
+        console.warn(
+          "[ChatService.getMyConversations] ensurePersonalSpace warning:",
+          err?.message || err,
+        );
+      }
     }
 
     const convWhere = {
@@ -954,6 +1408,13 @@ class ChatService {
     const pendingLeftLastMessages = [];
     for (const m of memberships) {
       if (!m.conversation) continue;
+      if (
+        isIntern &&
+        (m.conversation.id === PICARE_GROUP_DB_ID ||
+          this.isPersonalSpaceConversation(m.conversation))
+      ) {
+        continue;
+      }
       let dek = null;
       try {
         const dekInfo = await this._getOrEnsureConversationDek(m.conversation);
@@ -1438,7 +1899,17 @@ class ChatService {
   static async getConversationDetail(conversationId, userId) {
     conversationId = this.resolveDbConversationId(conversationId);
     if (conversationId === PICARE_GROUP_DB_ID) {
+      await this._assertInternChatAccessAllowed(conversationId, null, userId);
       await this.addUserToPicareGroup(userId).catch(() => null);
+    } else if (conversationId === PICARE_INTERN_GROUP_DB_ID) {
+      const roleLower = await this._resolveUserRole(userId);
+      if (
+        roleLower === UserRoles.INTERN ||
+        roleLower === UserRoles.ADMIN ||
+        roleLower === UserRoles.HR
+      ) {
+        await this.addUserToInternGroup(userId).catch(() => null);
+      }
     }
     const [membership, conversation] = await Promise.all([
       ConversationMember.findOne({
@@ -1469,6 +1940,7 @@ class ChatService {
     if (!conversation) {
       throw new NotFoundException(ErrorCodes.CHAT_CONVERSATION_NOT_FOUND);
     }
+    await this._assertInternChatAccessAllowed(conversationId, conversation, userId);
     if (!membership) {
       throw new ForbiddenException(ErrorCodes.CHAT_NOT_CONVERSATION_MEMBER);
     }
@@ -1537,9 +2009,15 @@ class ChatService {
    * Cập nhật thông tin nhóm (chỉ owner/admin)
    */
   static async updateConversation(conversationId, userId, dto, userRole = null) {
+    conversationId = this.resolveDbConversationId(conversationId);
     if (conversationId === PICARE_GROUP_DB_ID) {
       throw new ForbiddenException(
         "Không thể chỉnh sửa thông tin nhóm chính thức Đại gia đình - Picare Group",
+      );
+    }
+    if (conversationId === PICARE_INTERN_GROUP_DB_ID) {
+      throw new ForbiddenException(
+        "Không thể chỉnh sửa thông tin nhóm chính thức Cộng đồng Thực tập sinh - Picare",
       );
     }
     const isSysAdmin = String(userRole || "").toLowerCase() === "admin";
@@ -1688,10 +2166,12 @@ class ChatService {
   }
 
   /**
-   * Tạo & phát thẻ lịch sử cuộc gọi (`type: "call"`) vào phòng chat ngay khi cuộc gọi kết thúc / nhỡ / từ chối / hủy.
-   * - Idempotent theo `clientMessageId = "call-log:<callId>"` (chống ghi trùng 2 lần).
+   * Tạo hoặc cập nhật thẻ cuộc gọi (`type: "call"`) trong phòng chat.
+   * - Idempotent theo `clientMessageId = "call-log:<callId>"`:
+   *   + Lần đầu (khi bắt đầu cuộc gọi nhóm với `status: "active"` hoặc khi cuộc gọi 1-1 kết thúc): tạo tin nhắn mới & phát `new_message`.
+   *   + Các lần cập nhật sau (có người vào/rời cuộc gọi nhóm, hoặc cuộc gọi nhóm kết thúc): cập nhật tại chỗ (in-place) cùng 1 thẻ & phát `message_updated` (không bao giờ nhân đôi thẻ!).
    * - Mã hoá nội dung & metadata bằng DEK phòng chat chuẩn Defense-in-Depth.
-   * - Tự tăng `unreadCount` cho người nghe nếu là cuộc gọi nhỡ (`status === "missed"`).
+   * - Tự tăng `unreadCount` cho người nghe nếu cuộc gọi chuyển sang nhỡ/hủy (`status === "missed" | "cancelled"`).
    */
   static async createCallLogMessage(conversationId, callLog = {}, notifyUserIds = null) {
     if (!conversationId || !callLog?.callId || !callLog?.initiatorId) {
@@ -1701,25 +2181,24 @@ class ChatService {
     const dbConversationId = this.resolveDbConversationId(conversationId);
     const clientMessageId = `call-log:${String(callLog.callId)}`;
 
-    const existing = await Message.findOne({
-      where: {
-        conversationId: dbConversationId,
-        clientMessageId,
-      },
-      attributes: ["id"],
-    });
-    if (existing) {
-      return null;
-    }
-
-    const conversation = await Conversation.findByPk(dbConversationId);
+    const [existing, conversation] = await Promise.all([
+      Message.findOne({
+        where: {
+          conversationId: dbConversationId,
+          clientMessageId,
+        },
+      }),
+      Conversation.findByPk(dbConversationId),
+    ]);
     if (!conversation) return null;
 
     const { dek, version: dekVersion } =
       await this._getOrEnsureConversationDek(conversation);
 
     const mediaType = callLog.mediaType === "video" ? "video" : "audio";
+    const scope = callLog.scope === "group" ? "group" : "private";
     const status = String(callLog.status || "ended");
+    const isLiveStatus = status === "active" || status === "ringing";
     const durationSeconds = Math.max(0, Math.floor(Number(callLog.durationSeconds) || 0));
     const isVideo = mediaType === "video";
 
@@ -1732,11 +2211,35 @@ class ChatService {
       return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
     };
 
-    let fallbackContent = isVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
-    if (status === "ended" && durationSeconds > 0) {
+    let fallbackContent =
+      scope === "group"
+        ? isVideo
+          ? "Cuộc gọi video nhóm"
+          : "Cuộc gọi nhóm"
+        : isVideo
+          ? "Cuộc gọi video"
+          : "Cuộc gọi thoại";
+
+    if (isLiveStatus) {
+      fallbackContent =
+        scope === "group"
+          ? isVideo
+            ? "Đang có cuộc gọi video nhóm"
+            : "Đang có cuộc gọi nhóm"
+          : isVideo
+            ? "Đang gọi video"
+            : "Đang gọi thoại";
+    } else if (status === "ended" && durationSeconds > 0) {
       fallbackContent = `${fallbackContent} · ${formatDurationText(durationSeconds)}`;
     } else if (status === "missed") {
-      fallbackContent = isVideo ? "Cuộc gọi video nhỡ" : "Cuộc gọi nhỡ";
+      fallbackContent =
+        scope === "group"
+          ? isVideo
+            ? "Cuộc gọi video nhóm nhỡ"
+            : "Cuộc gọi nhóm nhỡ"
+          : isVideo
+            ? "Cuộc gọi video nhỡ"
+            : "Cuộc gọi nhỡ";
     } else if (status === "declined") {
       fallbackContent = isVideo ? "Cuộc gọi video bị từ chối" : "Cuộc gọi bị từ chối";
     } else if (status === "cancelled") {
@@ -1750,7 +2253,7 @@ class ChatService {
     const normalizedCallLog = {
       callId: String(callLog.callId),
       mediaType,
-      scope: callLog.scope === "group" ? "group" : "private",
+      scope,
       status,
       endReason: callLog.endReason ? String(callLog.endReason) : null,
       initiatorId: String(callLog.initiatorId),
@@ -1758,15 +2261,15 @@ class ChatService {
         ? String(callLog.initiatorName)
         : "Thành viên Picare",
       durationSeconds,
-      joinedCount: Number(callLog.joinedCount || 1),
-      participantCount: Number(callLog.participantCount || 2),
+      joinedCount: Math.max(0, Number(callLog.joinedCount ?? 1)),
+      participantCount: Math.max(1, Number(callLog.participantCount ?? 2)),
       startedAt: callLog.startedAt || new Date().toISOString(),
       answeredAt: callLog.answeredAt || null,
-      endedAt: callLog.endedAt || new Date().toISOString(),
+      endedAt: isLiveStatus ? null : callLog.endedAt || new Date().toISOString(),
     };
 
-    const messageId = randomUUID();
-    const actorId = String(callLog.initiatorId);
+    const actorId = String(existing?.senderId || callLog.initiatorId);
+    const messageId = existing?.id || randomUUID();
     const normalizedMetadata = {
       schemaVersion: 1,
       callLog: normalizedCallLog,
@@ -1790,65 +2293,116 @@ class ChatService {
     });
 
     const now = new Date();
-    const message = await Message.create({
-      id: messageId,
-      conversationId: conversation.id,
-      senderId: actorId,
-      type: "call",
-      clientMessageId,
-      content: encryptedContentResult.content,
-      ciphertext: encryptedContentResult.ciphertext,
-      iv: encryptedContentResult.iv,
-      authTag: encryptedContentResult.authTag,
-      keyVersion: encryptedContentResult.keyVersion,
-      searchTokens: encryptedContentResult.searchTokens,
-      metadata: encryptedMetaResult.publicMetadata,
-      encryptedMetadata: encryptedMetaResult.encryptedMetadata,
-      metadataIv: encryptedMetaResult.metadataIv,
-      metadataAuthTag: encryptedMetaResult.metadataAuthTag,
-      createdAt: now,
-    });
+    let isUpdate = false;
+    let prevStatus = null;
 
-    const updatePromises = [
-      Conversation.update(
-        { lastMessageId: message.id, lastMessageAt: now },
-        { where: { id: conversation.id } },
-      ),
-      ConversationMember.update(
-        { hiddenAt: null },
+    if (existing) {
+      isUpdate = true;
+      try {
+        const prevHydrated = this.hydrateMessage(existing, dek);
+        prevStatus = prevHydrated?.metadata?.callLog?.status || null;
+      } catch {
+        prevStatus = null;
+      }
+
+      // Guard against stale live update overwriting an already finalized call log
+      const prevWasTerminal =
+        prevStatus && prevStatus !== "active" && prevStatus !== "ringing";
+      if (prevWasTerminal && isLiveStatus) {
+        return null;
+      }
+
+      await Message.update(
         {
-          where: {
-            conversationId: conversation.id,
-            leftAt: null,
-            hiddenAt: { [Op.ne]: null },
-          },
+          content: encryptedContentResult.content,
+          ciphertext: encryptedContentResult.ciphertext,
+          iv: encryptedContentResult.iv,
+          authTag: encryptedContentResult.authTag,
+          keyVersion: encryptedContentResult.keyVersion,
+          searchTokens: encryptedContentResult.searchTokens,
+          metadata: encryptedMetaResult.publicMetadata,
+          encryptedMetadata: encryptedMetaResult.encryptedMetadata,
+          metadataIv: encryptedMetaResult.metadataIv,
+          metadataAuthTag: encryptedMetaResult.metadataAuthTag,
         },
-      ),
-    ];
+        { where: { id: messageId } },
+      );
 
-    // Mark unread for callees when a call is missed or cancelled before answer
-    if (status === "missed" || status === "cancelled") {
-      updatePromises.push(
-        ConversationMember.increment("unreadCount", {
+      if (
+        (status === "missed" || status === "cancelled") &&
+        prevStatus !== "missed" &&
+        prevStatus !== "cancelled"
+      ) {
+        await ConversationMember.increment("unreadCount", {
           by: 1,
           where: {
             conversationId: conversation.id,
             userId: { [Op.ne]: actorId },
             leftAt: null,
           },
-        }),
-      );
+        });
+      }
+    } else {
+      await Message.create({
+        id: messageId,
+        conversationId: conversation.id,
+        senderId: actorId,
+        type: "call",
+        clientMessageId,
+        content: encryptedContentResult.content,
+        ciphertext: encryptedContentResult.ciphertext,
+        iv: encryptedContentResult.iv,
+        authTag: encryptedContentResult.authTag,
+        keyVersion: encryptedContentResult.keyVersion,
+        searchTokens: encryptedContentResult.searchTokens,
+        metadata: encryptedMetaResult.publicMetadata,
+        encryptedMetadata: encryptedMetaResult.encryptedMetadata,
+        metadataIv: encryptedMetaResult.metadataIv,
+        metadataAuthTag: encryptedMetaResult.metadataAuthTag,
+        createdAt: now,
+      });
+
+      const updatePromises = [
+        Conversation.update(
+          { lastMessageId: messageId, lastMessageAt: now },
+          { where: { id: conversation.id } },
+        ),
+        ConversationMember.update(
+          { hiddenAt: null },
+          {
+            where: {
+              conversationId: conversation.id,
+              leftAt: null,
+              hiddenAt: { [Op.ne]: null },
+            },
+          },
+        ),
+      ];
+
+      // Mark unread for callees when a call is missed or cancelled before answer
+      if (status === "missed" || status === "cancelled") {
+        updatePromises.push(
+          ConversationMember.increment("unreadCount", {
+            by: 1,
+            where: {
+              conversationId: conversation.id,
+              userId: { [Op.ne]: actorId },
+              leftAt: null,
+            },
+          }),
+        );
+      }
+
+      await Promise.all(updatePromises);
     }
 
-    await Promise.all(updatePromises);
-
-    const fullMessage = await Message.findByPk(message.id, {
+    const fullMessage = await Message.findByPk(messageId, {
       include: [
         { model: User, as: "sender", attributes: SENDER_ATTRIBUTES },
         { model: MessageAttachment, as: "attachments" },
       ],
     });
-    const hydrated = this.hydrateMessage(fullMessage || message, dek);
+    const hydrated = this.hydrateMessage(fullMessage || existing, dek);
 
     let recipients = notifyUserIds;
     if (!Array.isArray(recipients) || recipients.length === 0) {
@@ -1860,15 +2414,21 @@ class ChatService {
     }
 
     if (recipients.length > 0) {
+      const socketEvent = isUpdate ? "message_updated" : "new_message";
+      const sseEvent = isUpdate ? "MESSAGE_UPDATED" : "NEW_MESSAGE";
       socketService.emitToConversationAndUsers(
         conversation.id,
         recipients,
-        "new_message",
+        socketEvent,
         hydrated,
       );
-      await ssePublisher.publishToUsers(recipients, "NEW_MESSAGE", hydrated);
+      await ssePublisher.publishToUsers(recipients, sseEvent, hydrated);
 
-      if (status === "missed" || status === "cancelled") {
+      const shouldEmitMissedEvent =
+        (status === "missed" || status === "cancelled") &&
+        prevStatus !== "missed" &&
+        prevStatus !== "cancelled";
+      if (shouldEmitMissedEvent) {
         const missedRecipients = recipients
           .map((uid) => String(uid))
           .filter((uid) => uid && uid !== String(actorId));
@@ -1894,16 +2454,22 @@ class ChatService {
       }
     }
 
-    return { hydrated, createdAt: now };
+    return { hydrated, createdAt: existing?.createdAt || now, updated: isUpdate };
   }
 
   /**
    * Thêm thành viên vào nhóm (chỉ Quản trị viên - người tạo phòng)
    */
   static async addMembers(conversationId, requesterId, newMemberIds, userRole = null) {
+    conversationId = this.resolveDbConversationId(conversationId);
     if (conversationId === PICARE_GROUP_DB_ID) {
       throw new ForbiddenException(
         "Thành viên được tự động đồng bộ vào nhóm chính thức Đại gia đình - Picare Group",
+      );
+    }
+    if (conversationId === PICARE_INTERN_GROUP_DB_ID) {
+      throw new ForbiddenException(
+        "Thành viên được tự động đồng bộ vào nhóm chính thức Cộng đồng Thực tập sinh - Picare",
       );
     }
     const isSysAdmin = String(userRole || "").toLowerCase() === "admin";
@@ -1989,9 +2555,15 @@ class ChatService {
    * Xóa thành viên khỏi nhóm (chỉ Quản trị viên) / tự rời nhóm (giữ nguyên lịch sử tới thời điểm rời)
    */
   static async removeMember(conversationId, requesterId, targetUserId, userRole = null) {
+    conversationId = this.resolveDbConversationId(conversationId);
     if (conversationId === PICARE_GROUP_DB_ID) {
       throw new ForbiddenException(
         "Không thể rời khỏi hoặc xoá thành viên khỏi nhóm chính thức Đại gia đình - Picare Group",
+      );
+    }
+    if (conversationId === PICARE_INTERN_GROUP_DB_ID) {
+      throw new ForbiddenException(
+        "Không thể rời khỏi hoặc xoá thành viên khỏi nhóm chính thức Cộng đồng Thực tập sinh - Picare",
       );
     }
     const isSysAdmin = String(userRole || "").toLowerCase() === "admin";
@@ -2170,6 +2742,7 @@ class ChatService {
    * @param {Object} options - { before, beforeId, limit }
    */
   static async getMessages(conversationId, userId, options = {}) {
+    conversationId = this.resolveDbConversationId(conversationId);
     const [membership, conversation] = await Promise.all([
       ConversationMember.findOne({
         where: { conversationId, userId },
@@ -2180,6 +2753,7 @@ class ChatService {
     if (!conversation) {
       throw new NotFoundException(ErrorCodes.CHAT_CONVERSATION_NOT_FOUND);
     }
+    await this._assertInternChatAccessAllowed(conversationId, conversation, userId);
     if (!membership) {
       throw new ForbiddenException(ErrorCodes.CHAT_NOT_CONVERSATION_MEMBER);
     }
@@ -2373,6 +2947,7 @@ class ChatService {
    */
   static async sendMessage(conversationId, senderId, dto = {}) {
     this.checkSendRateLimit(senderId);
+    conversationId = this.resolveDbConversationId(conversationId);
 
     const [membership, conversation] = await Promise.all([
       ConversationMember.findOne({
@@ -2381,11 +2956,12 @@ class ChatService {
       Conversation.findByPk(conversationId),
     ]);
 
-    if (!membership) {
-      throw new ForbiddenException(ErrorCodes.CHAT_NOT_CONVERSATION_MEMBER);
-    }
     if (!conversation) {
       throw new NotFoundException(ErrorCodes.CHAT_CONVERSATION_NOT_FOUND);
+    }
+    await this._assertInternChatAccessAllowed(conversationId, conversation, senderId);
+    if (!membership) {
+      throw new ForbiddenException(ErrorCodes.CHAT_NOT_CONVERSATION_MEMBER);
     }
 
     const {
@@ -3106,20 +3682,34 @@ class ChatService {
       unreadCount: 0,
     };
 
-    // Non-blocking fanout so marking a conversation read responds immediately
-    void ConversationMember.findAll({
-      where: { conversationId, leftAt: null },
-      attributes: ["userId"],
-    })
-      .then((members) => {
+    // Non-blocking fanout so marking a conversation read responds immediately.
+    // Respects `chatPreferences.sendReadReceipts`: when disabled, syncs unread clear only to the user's own devices.
+    void (async () => {
+      try {
+        const UserSettingsService = require("./user_settings.service");
+        const settingsMap =
+          await UserSettingsService.getEffectiveSettingsBatch([userId]);
+        const sendReadReceipts =
+          settingsMap.get(String(userId))?.chatPreferences?.sendReadReceipts !==
+          false;
+        if (!sendReadReceipts) {
+          socketService.emitToUser(userId, "message_read", payload);
+          return;
+        }
+        const members = await ConversationMember.findAll({
+          where: { conversationId, leftAt: null },
+          attributes: ["userId"],
+        });
         socketService.emitToConversationAndUsers(
           conversationId,
           members.map((m) => m.userId),
           "message_read",
           payload,
         );
-      })
-      .catch(() => {});
+      } catch {
+        // non-blocking
+      }
+    })();
 
     return payload;
   }
@@ -3164,9 +3754,15 @@ class ChatService {
    * - Nếu có tin nhắn mới gửi vào sau mốc clearedAt, hội thoại tự hiện lại (hiddenAt = null) nhưng chỉ xem được tin mới
    */
   static async deleteConversationForMe(conversationId, userId) {
+    conversationId = this.resolveDbConversationId(conversationId);
     if (conversationId === PICARE_GROUP_DB_ID) {
       throw new ForbiddenException(
         "Không thể xoá cuộc trò chuyện chính thức Đại gia đình - Picare Group",
+      );
+    }
+    if (conversationId === PICARE_INTERN_GROUP_DB_ID) {
+      throw new ForbiddenException(
+        "Không thể xoá cuộc trò chuyện chính thức Cộng đồng Thực tập sinh - Picare",
       );
     }
     const conversation = await Conversation.findByPk(conversationId);
@@ -3223,6 +3819,7 @@ class ChatService {
    * - Giữ nguyên phòng "Không gian của bạn" trống sạch để user tiếp tục lưu trữ
    */
   static async clearPersonalSpaceData(conversationId, userId) {
+    conversationId = this.resolveDbConversationId(conversationId);
     const [conversation, membership] = await Promise.all([
       Conversation.findByPk(conversationId),
       ConversationMember.findOne({
@@ -3233,6 +3830,7 @@ class ChatService {
     if (!conversation) {
       throw new NotFoundException(ErrorCodes.CHAT_CONVERSATION_NOT_FOUND);
     }
+    await this._assertInternChatAccessAllowed(conversationId, conversation, userId);
     if (!this.isPersonalSpaceConversation(conversation)) {
       throw new BadRequestException(
         "Thao tác này chỉ áp dụng cho phòng lưu trữ cá nhân Không gian của bạn",
@@ -4008,12 +4606,21 @@ class ChatService {
   }
 
   static async dissolveGroup(conversationId, userId, userRole = null) {
+    conversationId = this.resolveDbConversationId(conversationId);
     if (
       conversationId === PICARE_GROUP_DB_ID ||
       this.toPublicConversationId(conversationId) === PICARE_GROUP_PUBLIC_ID
     ) {
       throw new ForbiddenException(
         "Không thể giải tán nhóm chính thức Đại gia đình - Picare Group",
+      );
+    }
+    if (
+      conversationId === PICARE_INTERN_GROUP_DB_ID ||
+      this.toPublicConversationId(conversationId) === PICARE_INTERN_GROUP_PUBLIC_ID
+    ) {
+      throw new ForbiddenException(
+        "Không thể giải tán nhóm chính thức Cộng đồng Thực tập sinh - Picare",
       );
     }
 
