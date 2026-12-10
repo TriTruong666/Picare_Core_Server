@@ -1,0 +1,147 @@
+# Standalone Picare Core AI stack (dedicated pgvector Postgres + AI Redis + FastAPI + ARQ Worker)
+# Usage from Picare_Core_Server/:
+#   docker compose -f docker-compose.ai.yml up -d --build
+#   docker compose -f docker-compose.ai.yml exec core-ai-api alembic upgrade head
+#   docker compose -f docker-compose.ai.yml exec core-ai-api python -m app.scripts.seed_defaults
+
+services:
+  ai-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: picare-ai-postgres-dev
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "maintenance_work_mem=256MB"
+      - "-c"
+      - "effective_cache_size=1536MB"
+      - "-c"
+      - "max_connections=150"
+    environment:
+      POSTGRES_DB: ${AI_DB_NAME:-picare_ai_db}
+      POSTGRES_USER: ${AI_DB_USER:-picare_ai}
+      POSTGRES_PASSWORD: ${AI_DB_PASSWORD:-picare_ai_dev_pass}
+    ports:
+      - "127.0.0.1:${AI_DB_PORT:-5438}:5432"
+    volumes:
+      - picare-ai-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AI_DB_USER:-picare_ai} -d ${AI_DB_NAME:-picare_ai_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - picare-ai-network
+
+  ai-redis:
+    image: redis:7-alpine
+    container_name: picare-ai-redis-dev
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${AI_REDIS_PASSWORD:-picare_ai_redis_pass}", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${AI_REDIS_HOST_PORT:-6386}:6379"
+    volumes:
+      - picare-ai-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${AI_REDIS_PASSWORD:-picare_ai_redis_pass}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - picare-ai-network
+
+  core-ai-api:
+    build:
+      context: ./services/core_ai
+    container_name: picare-core-ai-api-dev
+    restart: unless-stopped
+    env_file:
+      - path: ./.env.development
+        required: false
+    environment:
+      ENVIRONMENT: ${AI_ENVIRONMENT:-dev}
+      LOG_LEVEL: ${AI_LOG_LEVEL:-INFO}
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8020"
+      CORS_ORIGINS: ${AI_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:1905}
+      DATABASE_URL: postgresql+asyncpg://${AI_DB_USER:-picare_ai}:${AI_DB_PASSWORD:-picare_ai_dev_pass}@ai-postgres:5432/${AI_DB_NAME:-picare_ai_db}
+      REDIS_URL: redis://:${AI_REDIS_PASSWORD:-picare_ai_redis_pass}@ai-redis:6379/0
+      AUTH_PROVIDER: ${AI_AUTH_PROVIDER:-grpc}
+      AUTH_GRPC_TARGET: ${AI_AUTH_GRPC_TARGET:-host.docker.internal:50051}
+      STORAGE_PROVIDER: ${AI_STORAGE_PROVIDER:-grpc}
+      STORAGE_GRPC_TARGET: ${AI_STORAGE_GRPC_TARGET:-host.docker.internal:50051}
+      STORAGE_GRPC_SERVICE_TOKEN: ${GRPC_STORAGE_SERVICE_TOKEN:-}
+      STORAGE_FALLBACK_LOCAL: ${AI_STORAGE_FALLBACK_LOCAL:-true}
+      CORE_AI_SERVICE_TOKEN: ${CORE_AI_SERVICE_TOKEN:-dev-core-ai-service-token-change-in-prod}
+      CORE_OCR_URL: ${AI_CORE_OCR_URL:-http://host.docker.internal:8010}
+      CORE_OCR_SERVICE_TOKEN: ${CORE_OCR_SERVICE_TOKEN:-}
+      OMS_DATABASE_URL: ${OMS_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5437/picare_oms_db_local}
+      SFA_DATABASE_URL: ${SFA_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5434/picare_saleforce_db_local}
+      WMS_DATABASE_URL: ${WMS_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5439/picare_wms_db_local}
+      OFFICE_DATABASE_URL: ${OFFICE_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5433/picare_office_db_local}
+      CORE_DATABASE_URL: ${CORE_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5432/picare_core_db_local}
+    ports:
+      - "${AI_API_PORT:-8020}:8020"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      ai-postgres:
+        condition: service_healthy
+      ai-redis:
+        condition: service_healthy
+    networks:
+      - picare-ai-network
+
+  core-ai-worker:
+    build:
+      context: ./services/core_ai
+    container_name: picare-core-ai-worker-dev
+    restart: unless-stopped
+    command: ["arq", "app.worker.WorkerSettings"]
+    env_file:
+      - path: ./.env.development
+        required: false
+    environment:
+      ENVIRONMENT: ${AI_ENVIRONMENT:-dev}
+      LOG_LEVEL: ${AI_LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+asyncpg://${AI_DB_USER:-picare_ai}:${AI_DB_PASSWORD:-picare_ai_dev_pass}@ai-postgres:5432/${AI_DB_NAME:-picare_ai_db}
+      REDIS_URL: redis://:${AI_REDIS_PASSWORD:-picare_ai_redis_pass}@ai-redis:6379/0
+      AUTH_PROVIDER: ${AI_AUTH_PROVIDER:-grpc}
+      AUTH_GRPC_TARGET: ${AI_AUTH_GRPC_TARGET:-host.docker.internal:50051}
+      STORAGE_PROVIDER: ${AI_STORAGE_PROVIDER:-grpc}
+      STORAGE_GRPC_TARGET: ${AI_STORAGE_GRPC_TARGET:-host.docker.internal:50051}
+      STORAGE_GRPC_SERVICE_TOKEN: ${GRPC_STORAGE_SERVICE_TOKEN:-}
+      STORAGE_FALLBACK_LOCAL: ${AI_STORAGE_FALLBACK_LOCAL:-true}
+      CORE_AI_SERVICE_TOKEN: ${CORE_AI_SERVICE_TOKEN:-dev-core-ai-service-token-change-in-prod}
+      CORE_OCR_URL: ${AI_CORE_OCR_URL:-http://host.docker.internal:8010}
+      CORE_OCR_SERVICE_TOKEN: ${CORE_OCR_SERVICE_TOKEN:-}
+      OMS_DATABASE_URL: ${OMS_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5437/picare_oms_db_local}
+      SFA_DATABASE_URL: ${SFA_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5434/picare_saleforce_db_local}
+      WMS_DATABASE_URL: ${WMS_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5439/picare_wms_db_local}
+      OFFICE_DATABASE_URL: ${OFFICE_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5433/picare_office_db_local}
+      CORE_DATABASE_URL: ${CORE_DATABASE_URL:-postgresql+asyncpg://picare_dev:M%40tkhau123@host.docker.internal:5432/picare_core_db_local}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "arq", "--check", "app.worker.WorkerSettings"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    depends_on:
+      ai-postgres:
+        condition: service_healthy
+      ai-redis:
+        condition: service_healthy
+    networks:
+      - picare-ai-network
+
+networks:
+  picare-ai-network:
+    driver: bridge
+
+volumes:
+  picare-ai-postgres-data:
+  picare-ai-redis-data:
