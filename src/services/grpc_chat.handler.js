@@ -392,6 +392,42 @@ const grpcChatHandler = {
   },
 
   /**
+   * RPC SyncInternGroupMembers
+   * Đồng bộ thành viên vào nhóm chính thức picare_intern_group:
+   * - Toàn bộ Thực tập sinh ACTIVE
+   * - Admin (Hệ Thống, role admin) & HR (role hr)
+   * - Leader của các phòng ban đang có Thực tập sinh
+   */
+  async syncInternGroupMembers(call, callback) {
+    try {
+      if (!requireAuthorization(call, callback)) return;
+      const req = call.request || {};
+      const result = await ChatService.syncInternGroupMembers({
+        addUserIds: Array.isArray(req.addUserIds) ? req.addUserIds : [],
+        removeUserIds: Array.isArray(req.removeUserIds)
+          ? req.removeUserIds
+          : [],
+        leaderUserIds: Array.isArray(req.leaderUserIds)
+          ? req.leaderUserIds
+          : [],
+      });
+
+      callback(null, {
+        success: true,
+        conversationId: result.conversationId,
+        addedUserIds: result.addedUserIds,
+        removedUserIds: result.removedUserIds,
+      });
+    } catch (error) {
+      fail(
+        callback,
+        mapDomainErrorToGrpc(error),
+        error.message || "Lỗi xử lý SyncInternGroupMembers",
+      );
+    }
+  },
+
+  /**
    * RPC RecallMessage
    */
   async recallMessage(call, callback) {

@@ -264,13 +264,22 @@ class SocketService {
       socket.leave(`conversation:${publicConversationId}`);
     });
 
-    // Typing indicators (C2)
-    socket.on("typing_start", ({ conversationId } = {}) => {
+    // Typing indicators (C2 — respects user's `chatPreferences.sendTypingIndicator`)
+    socket.on("typing_start", async ({ conversationId } = {}) => {
       if (!conversationId) return;
       const publicConversationId = toPublicConversationId(
         resolveDbConversationId(conversationId),
       );
       if (!socket.rooms.has(`conversation:${publicConversationId}`)) return;
+      try {
+        const UserSettingsService = require("./user_settings.service");
+        const map = await UserSettingsService.getEffectiveSettingsBatch([userId]);
+        if (map.get(String(userId))?.chatPreferences?.sendTypingIndicator === false) {
+          return;
+        }
+      } catch {
+        // non-blocking
+      }
       socket.to(`conversation:${publicConversationId}`).emit("user_typing", {
         conversationId: publicConversationId,
         userId,
@@ -490,6 +499,28 @@ class SocketService {
     }
 
     return socketIds.length;
+  }
+
+  /**
+   * Immediately close only sockets belonging to a specific revoked device session (`sid`).
+   */
+  disconnectSession(userId, sessionId, reason = "session_revoked") {
+    if (!this.io || !userId || !sessionId) return 0;
+
+    const targetSid = String(sessionId);
+    const socketIds = [...(this.connectedUsers.get(userId) || [])];
+    let closedCount = 0;
+
+    for (const socketId of socketIds) {
+      const socket = this.io.sockets.sockets.get(socketId);
+      if (!socket) continue;
+      if (String(socket.user?.sid || "") !== targetSid) continue;
+      socket.emit("session_revoked", { reason, sessionId: targetSid });
+      socket.disconnect(true);
+      closedCount += 1;
+    }
+
+    return closedCount;
   }
 
   _setMobileSocketState(userId, socketId, platform, state) {
