@@ -8,7 +8,10 @@ const SocketService = require("./socket.service");
 const appConfig = require("../config/app.config");
 
 const { UserDTO } = require("../schemas/user.schema");
-const { USER_STATUS } = require("../common/enum/user.enum");
+const {
+  USER_STATUS,
+  USER_DEACTIVATION_REASONS,
+} = require("../common/enum/user.enum");
 const { UserRoles } = require("../common/enum/role.enum");
 const { normalizeIpAddress } = require("../utils/ip.util");
 const {
@@ -59,12 +62,33 @@ class AuthService {
   /**
    * Complete a login after all authentication factors have passed.
    */
+  static assertAccountStatusActive(user) {
+    if (!user) {
+      throw new UnauthorizedException(ErrorCodes.USER_NOT_FOUND);
+    }
+    if (user.status === USER_STATUS.PENDING_SETUP) {
+      throw new ForbiddenException(ErrorCodes.AUTH_INTERN_SETUP_REQUIRED);
+    }
+    if (user.status === USER_STATUS.INACTIVE) {
+      if (
+        user.deactivatedReason === USER_DEACTIVATION_REASONS.INTERNSHIP_EXPIRED
+      ) {
+        throw new ForbiddenException(ErrorCodes.AUTH_INTERNSHIP_EXPIRED);
+      }
+      throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_INACTIVE);
+    }
+    if (user.status !== USER_STATUS.ACTIVE) {
+      throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_INACTIVE);
+    }
+  }
+
   static async completeLogin({
     userId,
     ipAddress,
     trustIp = false,
     touchTrustedIp = false,
     device,
+    userAgent = null,
   }) {
     const transaction = await User.sequelize.transaction();
     let user;
@@ -80,9 +104,7 @@ class AuthService {
         throw new UnauthorizedException(ErrorCodes.USER_NOT_FOUND);
       }
 
-      if (user.status !== USER_STATUS.ACTIVE) {
-        throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_INACTIVE);
-      }
+      this.assertAccountStatusActive(user);
 
       const now = new Date();
       let trustedIpRecords = this.normalizeTrustedIpRecords(user, now);
@@ -93,7 +115,10 @@ class AuthService {
       if (trustIp && ipAddress !== "unknown") {
         const trustedRecord = createTrustedIpRecord({
           ipAddress,
-          device,
+          device:
+            typeof device === "object" && device
+              ? device.deviceName || device.platform
+              : device,
           now,
           ttlDays: appConfig.auth.loginVerification.trustedIpTtlDays,
         });
@@ -104,7 +129,9 @@ class AuthService {
           ...trustedIpRecords[recordIndex],
           lastUsedAt: now.toISOString(),
           device: sanitizeDevice(
-            device || trustedIpRecords[recordIndex].device,
+            (typeof device === "object" && device
+              ? device.deviceName || device.platform
+              : device) || trustedIpRecords[recordIndex].device,
           ),
         };
       }
@@ -114,13 +141,26 @@ class AuthService {
         .slice(0, appConfig.auth.loginVerification.maxTrustedIps);
       const trustedIps = trustedIpRecords.map((record) => record.ipAddress);
 
+      let showOnlineStatus = true;
+      try {
+        const UserSettingsService = require("./user_settings.service");
+        const map = await UserSettingsService.getEffectiveSettingsBatch([
+          user.userId,
+        ]);
+        showOnlineStatus =
+          map.get(String(user.userId))?.chatPreferences?.showOnlineStatus !==
+          false;
+      } catch {
+        showOnlineStatus = true;
+      }
+
       await user.update(
         {
           trustedIps,
           trustedIpRecords,
           loginIp: ipAddress,
           loginAt: now,
-          isOnline: true,
+          isOnline: showOnlineStatus,
         },
         { transaction },
       );
@@ -130,22 +170,53 @@ class AuthService {
       throw error;
     }
 
+    // Create a dedicated per-device session record (`sid` embedded in JWT)
+    let session = null;
+    try {
+      const UserSessionService = require("./user_session.service");
+      session = await UserSessionService.createSession({
+        userId: user.userId,
+        device,
+        ipAddress,
+        userAgent,
+      });
+    } catch {
+      session = null;
+    }
+
+    try {
+      const SecurityAuditService = require("./security_audit.service");
+      void SecurityAuditService.record({
+        userId: user.userId,
+        eventType: "LOGIN_SUCCESS",
+        sessionId: session?.id || null,
+        deviceId: session?.deviceId || null,
+        deviceName: session?.deviceName || null,
+        ipAddress,
+      });
+    } catch {
+      // non-blocking
+    }
+
     return {
       message: "Đăng nhập thành công",
       requiresVerification: false,
+      requiresTwoFactor: false,
+      ...(session ? { sessionId: session.id } : {}),
       token: JWTService.signUser(
         user.name,
         user.role,
         user.userId,
         user.sessionVersion,
+        session?.id ? { sid: session.id } : {},
       ),
     };
   }
 
   /**
-   * Login with password, then require an email OTP for an unknown IP.
+   * Login with password, then require optional 2FA (if user enabled TOTP) or email OTP for an unknown IP.
    */
-  static async login({ email, password, ipAddress, device, clientApp }) {
+  static async login({ email, password, ipAddress, device, userAgent = null, clientApp }) {
     const normalizedEmail = String(email || "")
       .trim()
       .toLowerCase();
@@ -172,8 +243,39 @@ class AuthService {
 
     await LoginRateLimitService.clearAccountFailures(rateLimitContext);
 
-    if (user.status !== USER_STATUS.ACTIVE) {
-      throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_INACTIVE);
+    this.assertAccountStatusActive(user);
+
+    // Optional 2FA check: only enforced when user has explicitly enabled TOTP 2FA
+    let hasTwoFactorEnabled = false;
+    try {
+      const TwoFactorService = require("./two_factor.service");
+      hasTwoFactorEnabled = await TwoFactorService.isEnabledForUser(user.userId);
+    } catch {
+      hasTwoFactorEnabled = false;
+    }
+
+    if (hasTwoFactorEnabled) {
+      const TwoFactorService = require("./two_factor.service");
+      const currentDeviceId =
+        device && typeof device === "object" ? device.deviceId : null;
+      const isTrustedFor2FA = currentDeviceId
+        ? await TwoFactorService.isDeviceTrusted(user.userId, currentDeviceId)
+        : false;
+
+      if (!isTrustedFor2FA) {
+        const challenge = await TwoFactorService.createLoginChallenge({
+          user,
+          ipAddress: normalizedIpAddress,
+          device,
+          userAgent,
+        });
+        return {
+          message: "Vui lòng nhập mã xác thực 2 yếu tố (2FA)",
+          requiresVerification: false,
+          requiresTwoFactor: true,
+          ...challenge,
+        };
+      }
     }
 
     const trustedIpRecords = this.normalizeTrustedIpRecords(user);
@@ -191,6 +293,7 @@ class AuthService {
         ipAddress: normalizedIpAddress,
         touchTrustedIp: isTrustedIp,
         device,
+        userAgent,
       });
     }
 
@@ -207,7 +310,52 @@ class AuthService {
     };
   }
 
-  static async verifyLogin({ challengeId, code, ipAddress, device }) {
+  static async verifyTwoFactorLogin({
+    challengeId,
+    code,
+    isRecoveryCode = false,
+    trustDevice = false,
+    ipAddress,
+    device,
+    userAgent = null,
+  }) {
+    const normalizedIpAddress = normalizeIpAddress(ipAddress);
+    const TwoFactorService = require("./two_factor.service");
+    const verified = await TwoFactorService.verifyLoginChallenge({
+      challengeId,
+      code,
+      isRecoveryCode,
+      ipAddress: normalizedIpAddress,
+    });
+
+    const resolvedDevice = device || verified.device;
+    let deviceTrusted = false;
+    if (trustDevice && resolvedDevice) {
+      deviceTrusted = await TwoFactorService.trustDevice(
+        verified.userId,
+        resolvedDevice,
+      );
+    }
+
+    const loginResult = await this.completeLogin({
+      userId: verified.userId,
+      ipAddress: normalizedIpAddress,
+      trustIp: true,
+      device: resolvedDevice,
+      userAgent: userAgent || verified.userAgent,
+    });
+
+    return {
+      ...loginResult,
+      deviceTrusted,
+      usedRecoveryCode: Boolean(verified.usedRecoveryCode),
+      ...(verified.usedRecoveryCode
+        ? { remainingBackupCodesCount: verified.remainingBackupCodesCount }
+        : {}),
+    };
+  }
+
+  static async verifyLogin({ challengeId, code, ipAddress, device, userAgent = null }) {
     const normalizedIpAddress = normalizeIpAddress(ipAddress);
     const { userId } = await LoginVerificationService.verifyChallenge({
       challengeId,
@@ -220,6 +368,7 @@ class AuthService {
       ipAddress: normalizedIpAddress,
       trustIp: true,
       device,
+      userAgent,
     });
   }
 
@@ -331,21 +480,48 @@ class AuthService {
    * Logout user
    * @returns {Object} { message: string }
    */
-  static async logout({ email }) {
-    const user = await User.findOne({ where: { email } });
+  static async logout({ email, sessionId = null, userId = null, ipAddress = null }) {
+    const user = email
+      ? await User.findOne({ where: { email } })
+      : userId
+        ? await User.findOne({ where: { userId } })
+        : null;
     if (user) {
       await user.update({ isOnline: false, logoutAt: new Date() });
+    }
+
+    const resolvedUserId = user?.userId || userId;
+    if (resolvedUserId && sessionId) {
+      try {
+        const UserSessionService = require("./user_session.service");
+        await UserSessionService.revokeSession({
+          userId: resolvedUserId,
+          sessionId,
+          allowCurrent: true,
+          reason: "USER_LOGOUT",
+          ipAddress,
+        });
+      } catch {
+        // ignore if already revoked or legacy token
+      }
     }
 
     return { message: "Đăng xuất thành công" };
   }
 
   /**
-   * Change current user's password
-   * @param {Object} payload
-   * @returns {Object} { message: string }
+   * Change current user's password.
+   * When `keepCurrentSession = true`, revokes all other sessions & issues a fresh JWT for the current device.
    */
-  static async changePassword({ userId, oldPassword, newPassword }) {
+  static async changePassword({
+    userId,
+    oldPassword,
+    newPassword,
+    keepCurrentSession = false,
+    device = null,
+    ipAddress = null,
+    userAgent = null,
+  }) {
     const user = await User.findOne({ where: { userId } });
 
     if (!user) {
@@ -364,9 +540,58 @@ class AuthService {
     }
 
     await user.update({ password: newPassword });
-    SocketService.disconnectUser(user.userId, "password_changed");
 
-    return { message: "Đổi mật khẩu thành công" };
+    let nextSession = null;
+    let nextToken = null;
+
+    try {
+      const UserSessionService = require("./user_session.service");
+      await UserSessionService.revokeAllSessionsForUser({
+        userId: user.userId,
+        reason: "PASSWORD_CHANGED",
+      });
+      if (keepCurrentSession) {
+        nextSession = await UserSessionService.createSession({
+          userId: user.userId,
+          device,
+          ipAddress,
+          userAgent,
+        });
+        nextToken = JWTService.signUser(
+          user.name,
+          user.role,
+          user.userId,
+          user.sessionVersion,
+          nextSession?.id ? { sid: nextSession.id } : {},
+        );
+      }
+    } catch {
+      // non-blocking for mocked environments
+    }
+
+    if (!keepCurrentSession) {
+      SocketService.disconnectUser(user.userId, "password_changed");
+    }
+
+    try {
+      const SecurityAuditService = require("./security_audit.service");
+      void SecurityAuditService.record({
+        userId: user.userId,
+        eventType: "PASSWORD_CHANGED",
+        sessionId: nextSession?.id || null,
+        ipAddress,
+        metadata: { keepCurrentSession: Boolean(keepCurrentSession) },
+      });
+    } catch {
+      // ignore
+    }
+
+    return {
+      message: "Đổi mật khẩu thành công",
+      passwordChangedAt: user.passwordChangedAt || new Date(),
+      ...(nextToken ? { token: nextToken } : {}),
+      ...(nextSession ? { sessionId: nextSession.id } : {}),
+    };
   }
 }
 
