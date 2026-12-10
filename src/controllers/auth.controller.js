@@ -55,12 +55,13 @@ class AuthController {
     try {
       AuthController.validateRequest(req);
 
-      const { email, password } = req.body;
+      const { email, password, device } = req.body;
       const result = await AuthService.login({
         email,
         password,
         ipAddress: getRequestIp(req),
-        device: getRequestDevice(req),
+        device: device || getRequestDevice(req),
+        userAgent: req.headers?.["user-agent"] || null,
         clientApp: AuthController.getClientApp(req),
       });
 
@@ -84,7 +85,8 @@ class AuthController {
       const result = await AuthService.verifyLogin({
         ...req.body,
         ipAddress: getRequestIp(req),
-        device: getRequestDevice(req),
+        device: req.body?.device || getRequestDevice(req),
+        userAgent: req.headers?.["user-agent"] || null,
       });
       AuthController.setAuthCookie(res, result.token);
 
@@ -179,9 +181,33 @@ class AuthController {
 
       const { email } = req.body || {};
 
+      // Extract optional sessionId from cookie / Bearer JWT to revoke the current device session cleanly
+      let sessionId = null;
+      let tokenUserId = null;
+      try {
+        const JWTService = require("../services/jwt.service");
+        const authHeader = req.headers?.authorization;
+        const bearer = authHeader?.startsWith("Bearer ")
+          ? authHeader.slice(7).trim()
+          : null;
+        const rawToken = req.cookies?.token || bearer;
+        if (rawToken) {
+          const decoded = JWTService.verify(rawToken);
+          sessionId = decoded?.sid || null;
+          tokenUserId = decoded?.userId || null;
+        }
+      } catch {
+        // ignore
+      }
+
       AuthController.clearAuthCookie(res);
 
-      const result = await AuthService.logout({ email });
+      const result = await AuthService.logout({
+        email,
+        sessionId,
+        userId: tokenUserId,
+        ipAddress: getRequestIp(req),
+      });
 
       return ResponseHandler.success(res, null, result.message);
     } catch (error) {
@@ -196,16 +222,40 @@ class AuthController {
         throw new BadRequestException(ErrorCodes.BAD_REQUEST, errors.array());
       }
 
-      const { oldPassword, newPassword } = req.body;
+      const { oldPassword, newPassword, keepCurrentSession = false, device } =
+        req.body;
       const result = await AuthService.changePassword({
         userId: req.user.userId,
         oldPassword,
         newPassword,
+        keepCurrentSession: Boolean(keepCurrentSession),
+        device: device || getRequestDevice(req),
+        ipAddress: getRequestIp(req),
+        userAgent: req.headers?.["user-agent"] || null,
       });
+
+      if (result.token) {
+        AuthController.setAuthCookie(res, result.token);
+        const payload = AuthController.isMobileClient(req)
+          ? {
+              passwordChangedAt: result.passwordChangedAt,
+              sessionId: result.sessionId || null,
+              accessToken: result.token,
+            }
+          : {
+              passwordChangedAt: result.passwordChangedAt,
+              sessionId: result.sessionId || null,
+            };
+        return ResponseHandler.success(res, payload, result.message);
+      }
 
       AuthController.clearAuthCookie(res);
 
-      return ResponseHandler.success(res, null, result.message);
+      return ResponseHandler.success(
+        res,
+        { passwordChangedAt: result.passwordChangedAt },
+        result.message,
+      );
     } catch (error) {
       next(error);
     }
