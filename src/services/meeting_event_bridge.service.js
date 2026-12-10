@@ -41,7 +41,8 @@ const ALLOWED_USER_NOTIFICATION_EVENTS = new Set([
  * AND dispatches high-priority remote push notifications (meeting invites + 15m reminders).
  */
 function subscribeToMeetingEvents(socketService) {
-  const eventBusCfg = config.eventBusRedis || config.redis || {};
+  const eventBusCfg =
+    config.redis_event_bus || config.eventBusRedis || config.redis || {};
   const subscriber = new Redis({
     host: eventBusCfg.host || "localhost",
     port: Number(eventBusCfg.port) || 6379,
