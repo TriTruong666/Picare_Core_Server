@@ -32,6 +32,10 @@ async function runDatabaseMigrations(customSequelize = sequelize) {
 
       await customSequelize.query(`
         ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'ACTIVE';
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP WITH TIME ZONE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivated_reason VARCHAR(64);
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMP WITH TIME ZONE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS login_at TIMESTAMP WITH TIME ZONE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS logout_at TIMESTAMP WITH TIME ZONE;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS login_ip VARCHAR(100);
@@ -70,6 +74,7 @@ async function runDatabaseMigrations(customSequelize = sequelize) {
         CREATE UNIQUE INDEX IF NOT EXISTS users_user_id_key ON users (user_id);
         CREATE UNIQUE INDEX IF NOT EXISTS users_email_key ON users (email);
         CREATE UNIQUE INDEX IF NOT EXISTS users_phone_key ON users (phone);
+        CREATE INDEX IF NOT EXISTS idx_users_role_status ON users (role, status);
       `);
     }
 
@@ -80,6 +85,9 @@ async function runDatabaseMigrations(customSequelize = sequelize) {
     if (roleTableCheck?.[0]?.table_exists) {
       await customSequelize.query(`
         CREATE UNIQUE INDEX IF NOT EXISTS roles_name_key ON roles (name);
+        INSERT INTO roles (name, description, "createdAt", "updatedAt")
+        VALUES ('intern', 'Thực tập sinh Công ty TNHH Picare Việt Nam', NOW(), NOW())
+        ON CONFLICT (name) DO NOTHING;
       `);
     }
 
@@ -266,6 +274,176 @@ async function runDatabaseMigrations(customSequelize = sequelize) {
       CREATE INDEX IF NOT EXISTS idx_call_sessions_initiator ON call_sessions (initiator_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_call_sessions_status ON call_sessions (status);
     `);
+
+    // 8. Settings & Account Security Module tables:
+    //    `user_settings`, `user_two_factor`, `user_sessions`, `security_audit_logs`
+    console.log(
+      "[MIGRATION]: Ensuring Settings & Security tables (user_settings, user_two_factor, user_sessions, security_audit_logs)...",
+    );
+    await customSequelize.query(`
+      CREATE TABLE IF NOT EXISTS user_settings (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL,
+        theme_mode VARCHAR(16) NOT NULL DEFAULT 'auto',
+        notification_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        chat_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        security_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        call_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        version INTEGER NOT NULL DEFAULT 1,
+        "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE user_settings
+        ADD COLUMN IF NOT EXISTS theme_mode VARCHAR(16) NOT NULL DEFAULT 'auto',
+        ADD COLUMN IF NOT EXISTS notification_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        ADD COLUMN IF NOT EXISTS chat_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        ADD COLUMN IF NOT EXISTS security_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        ADD COLUMN IF NOT EXISTS call_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+        ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_user_settings_user_id ON user_settings (user_id);
+
+      CREATE TABLE IF NOT EXISTS user_two_factor (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL,
+        is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        method VARCHAR(24) NOT NULL DEFAULT 'totp',
+        totp_secret_encrypted TEXT,
+        totp_secret_iv VARCHAR(64),
+        totp_secret_auth_tag VARCHAR(64),
+        pending_secret_encrypted TEXT,
+        pending_secret_iv VARCHAR(64),
+        pending_secret_auth_tag VARCHAR(64),
+        pending_expires_at TIMESTAMP WITH TIME ZONE,
+        backup_codes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        trusted_devices JSONB NOT NULL DEFAULT '[]'::jsonb,
+        last_used_step BIGINT,
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TIMESTAMP WITH TIME ZONE,
+        enabled_at TIMESTAMP WITH TIME ZONE,
+        last_verified_at TIMESTAMP WITH TIME ZONE,
+        "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE user_two_factor
+        ADD COLUMN IF NOT EXISTS is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS method VARCHAR(24) NOT NULL DEFAULT 'totp',
+        ADD COLUMN IF NOT EXISTS totp_secret_encrypted TEXT,
+        ADD COLUMN IF NOT EXISTS totp_secret_iv VARCHAR(64),
+        ADD COLUMN IF NOT EXISTS totp_secret_auth_tag VARCHAR(64),
+        ADD COLUMN IF NOT EXISTS pending_secret_encrypted TEXT,
+        ADD COLUMN IF NOT EXISTS pending_secret_iv VARCHAR(64),
+        ADD COLUMN IF NOT EXISTS pending_secret_auth_tag VARCHAR(64),
+        ADD COLUMN IF NOT EXISTS pending_expires_at TIMESTAMP WITH TIME ZONE,
+        ADD COLUMN IF NOT EXISTS backup_codes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ADD COLUMN IF NOT EXISTS trusted_devices JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ADD COLUMN IF NOT EXISTS last_used_step BIGINT,
+        ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP WITH TIME ZONE,
+        ADD COLUMN IF NOT EXISTS enabled_at TIMESTAMP WITH TIME ZONE,
+        ADD COLUMN IF NOT EXISTS last_verified_at TIMESTAMP WITH TIME ZONE;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_user_two_factor_user_id ON user_two_factor (user_id);
+      CREATE INDEX IF NOT EXISTS idx_user_two_factor_enabled ON user_two_factor (is_enabled);
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL,
+        device_id VARCHAR(128) NOT NULL,
+        device_name VARCHAR(160) NOT NULL DEFAULT 'Thiết bị chưa rõ',
+        device_model VARCHAR(120),
+        platform VARCHAR(20) NOT NULL DEFAULT 'unknown',
+        os_version VARCHAR(64),
+        app_version VARCHAR(32),
+        ip_address VARCHAR(100),
+        user_agent TEXT,
+        biometric_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        biometric_type VARCHAR(24),
+        biometric_enabled_at TIMESTAMP WITH TIME ZONE,
+        last_active_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        revoked_at TIMESTAMP WITH TIME ZONE,
+        revoked_reason VARCHAR(48),
+        "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE user_sessions
+        ADD COLUMN IF NOT EXISTS device_model VARCHAR(120),
+        ADD COLUMN IF NOT EXISTS os_version VARCHAR(64),
+        ADD COLUMN IF NOT EXISTS app_version VARCHAR(32),
+        ADD COLUMN IF NOT EXISTS ip_address VARCHAR(100),
+        ADD COLUMN IF NOT EXISTS user_agent TEXT,
+        ADD COLUMN IF NOT EXISTS biometric_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS biometric_type VARCHAR(24),
+        ADD COLUMN IF NOT EXISTS biometric_enabled_at TIMESTAMP WITH TIME ZONE,
+        ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMP WITH TIME ZONE,
+        ADD COLUMN IF NOT EXISTS revoked_reason VARCHAR(48);
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active ON user_sessions (user_id, revoked_at, last_active_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user_device ON user_sessions (user_id, device_id);
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions (expires_at);
+
+      CREATE TABLE IF NOT EXISTS security_audit_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL,
+        event_type VARCHAR(48) NOT NULL,
+        session_id UUID,
+        device_id VARCHAR(128),
+        device_name VARCHAR(160),
+        ip_address VARCHAR(100),
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_security_audit_logs_user_created ON security_audit_logs (user_id, "createdAt" DESC);
+      CREATE INDEX IF NOT EXISTS idx_security_audit_logs_event_type ON security_audit_logs (event_type);
+    `);
+
+    if (userTableCheck?.[0]?.table_exists) {
+      await customSequelize.query(`
+        DO $$ BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'user_settings'::regclass
+              AND conname = 'fk_user_settings_user_id'
+          ) THEN
+            ALTER TABLE user_settings
+              ADD CONSTRAINT fk_user_settings_user_id
+              FOREIGN KEY (user_id) REFERENCES users (user_id)
+              ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'user_two_factor'::regclass
+              AND conname = 'fk_user_two_factor_user_id'
+          ) THEN
+            ALTER TABLE user_two_factor
+              ADD CONSTRAINT fk_user_two_factor_user_id
+              FOREIGN KEY (user_id) REFERENCES users (user_id)
+              ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'user_sessions'::regclass
+              AND conname = 'fk_user_sessions_user_id'
+          ) THEN
+            ALTER TABLE user_sessions
+              ADD CONSTRAINT fk_user_sessions_user_id
+              FOREIGN KEY (user_id) REFERENCES users (user_id)
+              ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'security_audit_logs'::regclass
+              AND conname = 'fk_security_audit_logs_user_id'
+          ) THEN
+            ALTER TABLE security_audit_logs
+              ADD CONSTRAINT fk_security_audit_logs_user_id
+              FOREIGN KEY (user_id) REFERENCES users (user_id)
+              ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+          END IF;
+        END $$;
+      `);
+    }
 
     console.log("[MIGRATION]: Database migrations completed successfully.");
   } catch (error) {
