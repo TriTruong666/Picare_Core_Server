@@ -15,6 +15,15 @@ service AuthService {
   // Kiểm tra userId còn tồn tại trước khi lưu tham chiếu.
   rpc GetUser (GetUserRequest) returns (GetUserResponse) {}
   rpc GetUsersByIds (GetUsersByIdsRequest) returns (GetUsersByIdsResponse) {}
+
+  // Quản lý vòng đời tài khoản Thực tập sinh từ Picare Office Server
+  rpc ProvisionInternUser (ProvisionInternUserRequest) returns (ProvisionInternUserResponse) {}
+  rpc ActivateInternUser (ActivateInternUserRequest) returns (ActivateInternUserResponse) {}
+  rpc DeactivateInternUser (DeactivateInternUserRequest) returns (InternStatusResponse) {}
+  rpc ReactivateInternUser (ReactivateInternUserRequest) returns (InternStatusResponse) {}
+
+  // Cấp phiên đăng nhập tự động ngay sau khi hoàn tất kích hoạt Pre-Auth (Nhân sự & Thực tập sinh)
+  rpc IssueOnboardingSession (IssueOnboardingSessionRequest) returns (IssueOnboardingSessionResponse) {}
 }
 
 message VerifyTokenRequest {
@@ -73,6 +82,69 @@ message GetUserResponse {
 
 message GetUsersByIdsRequest { repeated string userIds = 1; }
 message GetUsersByIdsResponse { repeated HubUser users = 1; repeated string missingUserIds = 2; }
+
+message ProvisionInternUserRequest {
+  string name = 1;
+  string email = 2;
+  string phone = 3;
+  string tempPassword = 4;
+  string existingUserId = 5;
+}
+
+message ProvisionInternUserResponse {
+  bool success = 1;
+  string userId = 2;
+  string email = 3;
+  string status = 4;
+  bool reused = 5;
+  string message = 6;
+}
+
+message ActivateInternUserRequest {
+  string userId = 1;
+  string tempPassword = 2;
+  string newPassword = 3;
+  string name = 4;
+  string phone = 5;
+}
+
+message ActivateInternUserResponse {
+  bool success = 1;
+  string userId = 2;
+  string email = 3;
+  string status = 4;
+  string message = 5;
+}
+
+message DeactivateInternUserRequest {
+  string userId = 1;
+  string reason = 2;
+}
+
+message ReactivateInternUserRequest {
+  string userId = 1;
+}
+
+message InternStatusResponse {
+  bool success = 1;
+  string userId = 2;
+  string status = 3;
+  string message = 4;
+}
+
+message IssueOnboardingSessionRequest {
+  string userId = 1;
+  string ipAddress = 2;
+  string userAgent = 3;
+  string device = 4;
+}
+
+message IssueOnboardingSessionResponse {
+  bool success = 1;
+  string accessToken = 2;
+  string sessionId = 3;
+  string message = 4;
+}
 
 service LicenseService {
   // Lấy trạng thái kích hoạt của client và danh sách các tính năng được mở khóa
@@ -167,6 +239,22 @@ service MailService {
   rpc SendOfficeInvitationMail (OfficeInvitationMailRequest) returns (MailSendResponse) {}
   rpc SendOrderReturnSigningMail (OrderReturnSigningMailRequest) returns (MailSendResponse) {}
   rpc SendInterviewInvitationMail (InterviewInvitationMailRequest) returns (MailSendResponse) {}
+  rpc SendInternInvitationMail (InternInvitationMailRequest) returns (MailSendResponse) {}
+}
+
+message InternInvitationMailRequest {
+  string to = 1;
+  string recipientName = 2;
+  string departmentName = 3;
+  string position = 4;
+  string inviterName = 5;
+  string accountEmail = 6;
+  string tempPassword = 7;
+  string encryptedJoinKey = 8;
+  string startDate = 9;
+  string endDate = 10;
+  string expiresAt = 11;
+  string actionUrl = 12;
 }
 
 message InterviewInvitationMailRequest {
@@ -193,6 +281,12 @@ message OfficeInvitationMailRequest {
   string accountEmail = 4;
   string actionUrl = 5;
   string expiresAt = 6;
+  string encryptedJoinKey = 7;
+  string departmentName = 8;
+  string position = 9;
+  string inviterName = 10;
+  string iosAppUrl = 11;
+  string androidAppUrl = 12;
 }
 
 message OrderReturnSigningMailRequest {
@@ -339,6 +433,9 @@ service ChatService {
   // Đồng bộ danh sách thành viên vào nhóm chat phòng ban/đội bán hàng
   rpc SyncConversationMembers (SyncConversationMembersRequest) returns (SyncConversationMembersResponse) {}
 
+  // Đồng bộ thành viên nhóm Thực tập sinh (picare_intern_group): Interns + Admin + HR + Leaders có thực tập sinh
+  rpc SyncInternGroupMembers (SyncInternGroupMembersRequest) returns (SyncInternGroupMembersResponse) {}
+
   // Thu hồi tin nhắn
   rpc RecallMessage (RecallMessageRequest) returns (RecallMessageResponse) {}
 
@@ -483,4 +580,17 @@ message DeleteMessageForMeResponse {
   bool success = 1;
   string message = 2;
   string messageId = 3;
+}
+
+message SyncInternGroupMembersRequest {
+  repeated string addUserIds = 1;
+  repeated string removeUserIds = 2;
+  repeated string leaderUserIds = 3;
+}
+
+message SyncInternGroupMembersResponse {
+  bool success = 1;
+  string conversationId = 2;
+  repeated string addedUserIds = 3;
+  repeated string removedUserIds = 4;
 }

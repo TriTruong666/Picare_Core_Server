@@ -655,79 +655,196 @@ class MailService {
     accountEmail,
     actionUrl,
     expiresAt,
+    encryptedJoinKey = "",
+    departmentName = "",
+    position = "",
+    inviterName = "",
+    iosAppUrl = "",
+    androidAppUrl = "",
   }) {
+    const QRCode = require("qrcode");
     const escape = this.escapeHtml;
     const expires = new Intl.DateTimeFormat("vi-VN", {
       timeZone: "Asia/Ho_Chi_Minh",
       dateStyle: "long",
       timeStyle: "short",
     }).format(new Date(expiresAt));
-    const { webUrl, mobileOpenUrl, mobileAppDeepLink } =
+    const { webUrl, mobileOpenUrl, mobileAppDeepLink, token } =
       this.buildOfficeInvitationLinks(actionUrl);
+    const cleanJoinKey = String(encryptedJoinKey || "").trim();
+    const displayJoinKey = cleanJoinKey || token;
+
+    const resolvedIosUrl = String(
+      iosAppUrl || process.env.MOBILE_IOS_APP_URL || "https://apps.apple.com",
+    ).trim();
+    const resolvedAndroidUrl = String(
+      androidAppUrl ||
+        process.env.MOBILE_ANDROID_APP_URL ||
+        "https://play.google.com",
+    ).trim();
+
+    const attachments = [];
+    let hasIosQr = false;
+    let hasAndroidQr = false;
+    try {
+      const [iosBuf, androidBuf] = await Promise.all([
+        QRCode.toBuffer(resolvedIosUrl, {
+          type: "png",
+          width: 168,
+          margin: 1,
+          color: { dark: "#111827", light: "#FFFFFF" },
+        }),
+        QRCode.toBuffer(resolvedAndroidUrl, {
+          type: "png",
+          width: 168,
+          margin: 1,
+          color: { dark: "#111827", light: "#FFFFFF" },
+        }),
+      ]);
+      attachments.push(
+        {
+          filename: "picare-ios-qr.png",
+          content: iosBuf,
+          cid: "picare-office-qr-ios",
+          contentType: "image/png",
+        },
+        {
+          filename: "picare-android-qr.png",
+          content: androidBuf,
+          cid: "picare-office-qr-android",
+          contentType: "image/png",
+        },
+      );
+      hasIosQr = true;
+      hasAndroidQr = true;
+    } catch (qrErr) {
+      console.warn(
+        "[MAIL] Could not generate office app QR buffers:",
+        qrErr.message,
+      );
+    }
+
     const subject = "Lời mời tham gia Picare Office";
     const year = new Date().getFullYear();
-    const preheader = `${companyName} mời Anh/Chị thiết lập tài khoản và tham gia Picare Office trên ứng dụng di động hoặc trình duyệt Web.`;
+    const preheader = `${companyName} mời Anh/Chị thiết lập hồ sơ và tham gia Picare Office bằng mã khóa kích hoạt.`;
     const footer = `© ${year} Picare Office — Bảo lưu mọi quyền. Đây là email tự động, vui lòng không trả lời email này.`;
 
-    // Flat minimalist editorial layout: single white column, hairline rules,
-    // no nested cards, no box-shadow, no wide letter-spacing, no dot UI, no <strong>.
+    const qrBlockHtml =
+      hasIosQr && hasAndroidQr
+        ? [
+            '<table role="presentation" style="width:100%;border-collapse:collapse;margin:16px 0 22px">',
+            "<tr>",
+            '<td style="width:50%;padding:12px;text-align:center;border:1px solid #e4e4e7;border-radius:10px">',
+            '<img src="cid:picare-office-qr-ios" alt="QR Tải ứng dụng Picare Office trên iOS" width="132" height="132" style="display:block;margin:0 auto 8px;border:0" />',
+            '<div style="font-size:13px;font-weight:500;color:#111827">Tải ứng dụng iOS</div>',
+            `<a href="${escape(resolvedIosUrl)}" style="font-size:12px;color:#52525b;text-decoration:underline">App Store</a>`,
+            "</td>",
+            '<td style="width:12px"></td>',
+            '<td style="width:50%;padding:12px;text-align:center;border:1px solid #e4e4e7;border-radius:10px">',
+            '<img src="cid:picare-office-qr-android" alt="QR Tải ứng dụng Picare Office trên Android" width="132" height="132" style="display:block;margin:0 auto 8px;border:0" />',
+            '<div style="font-size:13px;font-weight:500;color:#111827">Tải ứng dụng Android</div>',
+            `<a href="${escape(resolvedAndroidUrl)}" style="font-size:12px;color:#52525b;text-decoration:underline">Google Play</a>`,
+            "</td>",
+            "</tr>",
+            "</table>",
+          ].join("")
+        : "";
+
+    const joinKeyBlockHtml = displayJoinKey
+      ? [
+          '<p style="margin:0 0 10px">Sau khi mở ứng dụng, Anh/Chị vui lòng chọn mục <span style="color:#111827">Nhân viên mới / Thực tập sinh</span> và dán mã khóa bảo mật bên dưới (chưa cần đăng nhập trước):</p>',
+          `<div style="margin:0 0 22px;padding:14px 16px;background-color:#f4f4f5;border:1px solid #d4d4d8;border-radius:10px;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:13px;line-height:1.55;color:#111827;word-break:break-all;user-select:all;-webkit-user-select:all">${escape(displayJoinKey)}</div>`,
+        ].join("")
+      : "";
+
+    // Flat minimalist editorial layout 1-to-1 with sendInternInvitationMail:
+    // single white column, hairline rules, zero letter-spacing, zero bold, zero box-shadow, zero dot UI.
     const html = [
       '<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
       '<body style="margin:0;padding:0;background-color:#ffffff;color:#18181b">',
       `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all">${escape(preheader)}</div>`,
-      "<div style=\"max-width:560px;margin:0 auto;padding:36px 24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14.5px;line-height:1.68;color:#3f3f46\">",
-      '<div style="padding-bottom:16px;margin-bottom:28px;border-bottom:1px solid #e5e7eb;font-size:14px;font-weight:600;color:#111827">Picare Office</div>',
-      `<h1 style="margin:0 0 18px;font-size:22px;font-weight:600;line-height:1.35;color:#111827">${subject}</h1>`,
-      `<p style="margin:0 0 14px">Kính gửi Anh/Chị <span style="font-weight:600;color:#111827">${escape(recipientName)}</span>,</p>`,
-      `<p style="margin:0 0 14px"><span style="font-weight:600;color:#111827">${escape(companyName)}</span> trân trọng mời Anh/Chị tham gia hệ thống Picare Office để sử dụng các tiện ích và phối hợp công việc trong đơn vị.</p>`,
-      `<p style="margin:0 0 22px">Lời mời này được cấp riêng cho tài khoản <span style="font-weight:600;color:#111827">${escape(accountEmail)}</span>. Vui lòng mở bằng ứng dụng Picare Office trên điện thoại hoặc trình duyệt Web, đăng nhập đúng tài khoản trên và hoàn tất thiết lập hồ sơ một lần duy nhất.</p>`,
-      '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 26px;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb;font-size:13.5px">',
+      "<div style=\"max-width:580px;margin:0 auto;padding:36px 24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14.5px;line-height:1.68;color:#3f3f46\">",
+      '<div style="padding-bottom:16px;margin-bottom:26px;border-bottom:1px solid #e5e7eb;font-size:14px;font-weight:500;color:#111827">Picare Việt Nam · Picare Office</div>',
+      `<h1 style="margin:0 0 18px;font-size:21px;font-weight:500;line-height:1.35;color:#111827">${escape(subject)}</h1>`,
+      `<p style="margin:0 0 14px">Kính gửi Anh/Chị <span style="color:#111827">${escape(recipientName)}</span>,</p>`,
+      `<p style="margin:0 0 18px"><span style="color:#111827">${escape(companyName)}</span> trân trọng mời Anh/Chị tham gia hệ thống Picare Office để hoàn tất thiết lập hồ sơ nhân sự và phối hợp công việc trong đơn vị.</p>`,
+      '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 22px;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb;font-size:13.5px">',
       "<tr>",
-      '<td style="padding:10px 0;color:#71717a;width:36%">Đơn vị</td>',
-      `<td style="padding:10px 0;text-align:right;font-weight:600;color:#111827">${escape(companyName)}</td>`,
+      '<td style="padding:10px 0;color:#71717a;width:38%">Đơn vị</td>',
+      `<td style="padding:10px 0;text-align:right;color:#111827">${escape(companyName)}</td>`,
       "</tr>",
+      departmentName
+        ? `<tr><td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Phòng ban</td><td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(departmentName)}</td></tr>`
+        : "",
+      position
+        ? `<tr><td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Vị trí</td><td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(position)}</td></tr>`
+        : "",
+      inviterName
+        ? `<tr><td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Người gửi lời mời</td><td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(inviterName)}</td></tr>`
+        : "",
       "<tr>",
       '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Tài khoản đăng nhập</td>',
-      `<td style="padding:10px 0;text-align:right;font-weight:600;color:#111827;border-top:1px solid #f4f4f5">${escape(accountEmail)}</td>`,
+      `<td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(accountEmail)}</td>`,
       "</tr>",
       "<tr>",
       '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Thời hạn hiệu lực</td>',
       `<td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">03 ngày (đến ${escape(expires)})</td>`,
       "</tr>",
       "</table>",
+      `<p style="margin:0 0 18px">Lời mời này được cấp riêng cho tài khoản <span style="color:#111827">${escape(accountEmail)}</span>. Anh/Chị chỉ cần dán mã khóa kích hoạt vào ứng dụng Picare Office để hoàn tất thiết lập hồ sơ một lần duy nhất, sau đó đăng nhập bằng tài khoản trên.</p>`,
+      '<p style="margin:0 0 8px">Để thiết lập trên điện thoại, vui lòng quét mã QR bên dưới để tải ứng dụng <span style="color:#111827">Picare Office</span> (iOS / Android):</p>',
+      qrBlockHtml,
+      joinKeyBlockHtml,
       '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 22px">',
       "<tr>",
       '<td style="padding:0 0 10px">',
-      `<a href="${escape(mobileOpenUrl)}" style="display:block;width:100%;box-sizing:border-box;padding:13px 20px;background-color:#141416;color:#ffffff;text-decoration:none;text-align:center;font-size:14.5px;font-weight:600;border-radius:10px">Mở trên ứng dụng Picare Office</a>`,
+      `<a href="${escape(mobileOpenUrl)}" style="display:block;width:100%;box-sizing:border-box;padding:13px 20px;background-color:#141416;color:#ffffff;text-decoration:none;text-align:center;font-size:14.5px;font-weight:500;border-radius:10px">Mở trên ứng dụng Picare Office</a>`,
       "</td>",
       "</tr>",
       "<tr>",
       '<td style="padding:0">',
-      `<a href="${escape(webUrl)}" style="display:block;width:100%;box-sizing:border-box;padding:12px 20px;background-color:#ffffff;color:#141416;text-decoration:none;text-align:center;font-size:14.5px;font-weight:600;border:1px solid #d4d4d8;border-radius:10px">Thiết lập trên trình duyệt Web</a>`,
+      `<a href="${escape(webUrl)}" style="display:block;width:100%;box-sizing:border-box;padding:12px 20px;background-color:#ffffff;color:#141416;text-decoration:none;text-align:center;font-size:14.5px;font-weight:500;border:1px solid #d4d4d8;border-radius:10px">Thiết lập trên trình duyệt Web</a>`,
       "</td>",
       "</tr>",
       "</table>",
-      `<p style="margin:0 0 14px;font-size:13px;line-height:1.65;color:#71717a">Liên kết có hiệu lực trong 03 ngày, đến ${escape(expires)} (giờ Việt Nam). Sau thời điểm này, Anh/Chị vui lòng liên hệ người quản lý để được gửi lại lời mời.</p>`,
-      '<div style="padding-left:12px;border-left:2px solid #d4d4d8;font-size:12.5px;line-height:1.6;color:#71717a;margin:0 0 24px">Để bảo mật tài khoản, vui lòng không chia sẻ hoặc chuyển tiếp liên kết này. Nếu Anh/Chị không phải người nhận dự kiến, vui lòng bỏ qua email và thông báo cho người quản lý của đơn vị.</div>',
-      '<p style="margin:0 0 24px;color:#18181b">Trân trọng,<br><span style="font-weight:600;color:#111827">Picare Office</span></p>',
+      `<p style="margin:0 0 14px;font-size:13px;line-height:1.65;color:#71717a">Mã khóa và liên kết có hiệu lực trong 03 ngày, đến ${escape(expires)} (giờ Việt Nam). Sau thời điểm này, Anh/Chị vui lòng liên hệ người quản lý để được gửi lại lời mời.</p>`,
+      '<div style="padding-left:12px;border-left:2px solid #d4d4d8;font-size:12.5px;line-height:1.6;color:#71717a;margin:0 0 24px">Mã khóa này được mã hóa định danh riêng cho Anh/Chị và chỉ sử dụng một lần. Vui lòng không chia sẻ hoặc chuyển tiếp email này cho người khác.</div>',
+      '<p style="margin:0 0 24px;color:#18181b">Trân trọng,<br><span style="color:#111827">Bộ phận Nhân sự — Picare Office</span></p>',
       `<div style="padding-top:18px;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.6;color:#a1a1aa">${escape(footer)}</div>`,
       "</div></body></html>",
     ].join("");
 
     const text = [
       `Kính gửi Anh/Chị ${recipientName},`,
-      `${companyName} trân trọng mời Anh/Chị tham gia hệ thống Picare Office để sử dụng các tiện ích và phối hợp công việc trong đơn vị.`,
-      `Lời mời này được cấp riêng cho tài khoản ${accountEmail}. Vui lòng đăng nhập bằng đúng tài khoản này và hoàn tất thiết lập hồ sơ một lần duy nhất.`,
+      `${companyName} trân trọng mời Anh/Chị tham gia hệ thống Picare Office để hoàn tất thiết lập hồ sơ nhân sự và phối hợp công việc trong đơn vị.`,
+      departmentName ? `Phòng ban: ${departmentName}` : "",
+      position ? `Vị trí: ${position}` : "",
+      inviterName ? `Người gửi lời mời: ${inviterName}` : "",
+      `Tài khoản đăng nhập: ${accountEmail}`,
+      `Lời mời này được cấp riêng cho tài khoản ${accountEmail}. Anh/Chị vui lòng mở ứng dụng Picare Office, chọn mục Nhân viên mới / Thực tập sinh và dán mã khóa bên dưới để hoàn tất thiết lập hồ sơ (chưa cần đăng nhập trước), sau đó đăng nhập vào hệ thống.`,
+      displayJoinKey
+        ? `Mã khóa kích hoạt (chỉ sử dụng một lần):\n${displayJoinKey}`
+        : "",
       `Mở trên ứng dụng Picare Office: ${mobileOpenUrl}`,
       `Liên kết trực tiếp ứng dụng di động: ${mobileAppDeepLink}`,
       `Thiết lập trên trình duyệt Web: ${webUrl}`,
-      `Liên kết có hiệu lực trong 03 ngày, đến ${expires} (giờ Việt Nam). Sau thời điểm này, Anh/Chị vui lòng liên hệ người quản lý để được gửi lại lời mời.`,
-      "Để bảo mật tài khoản, vui lòng không chia sẻ hoặc chuyển tiếp liên kết này. Nếu Anh/Chị không phải người nhận dự kiến, vui lòng bỏ qua email và thông báo cho người quản lý của đơn vị.",
-      "Trân trọng,\nPicare Office",
+      `Tải ứng dụng Picare Office:\n- iOS: ${resolvedIosUrl}\n- Android: ${resolvedAndroidUrl}`,
+      `Mã khóa và liên kết có hiệu lực trong 03 ngày, đến ${expires} (giờ Việt Nam). Sau thời điểm này, Anh/Chị vui lòng liên hệ người quản lý để được gửi lại lời mời.`,
+      "Để bảo mật tài khoản, vui lòng không chia sẻ hoặc chuyển tiếp mã khóa hoặc liên kết này cho người khác.",
+      "Trân trọng,\nBộ phận Nhân sự — Picare Office",
       footer,
-    ].join("\n\n");
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
-    return this.sendMail({ to, subject, html, text, sender: "office" });
+    return this.sendMail({
+      to,
+      subject,
+      html,
+      text,
+      attachments,
+      sender: "office",
+    });
   }
 
   static _formatIcsUtc(dateValue) {
@@ -1039,6 +1156,214 @@ class MailService {
       smtpUser,
       mailFrom,
       mailFromName,
+    });
+  }
+
+  /**
+   * Gửi thư mời Thực tập sinh tham gia Picare Office (Công ty TNHH Picare Việt Nam).
+   * Chuẩn hoá theo bố cục tối giản đơn sắc của template thư mời phỏng vấn & Picare Office:
+   * nền trắng phẳng, kẻ mảnh, không tracking (letter-spacing), không màu mè, không chữ bold.
+   */
+  static async sendInternInvitationMail({
+    to,
+    recipientName,
+    departmentName,
+    position = "",
+    inviterName = "",
+    accountEmail,
+    tempPassword,
+    encryptedJoinKey,
+    startDate = "",
+    endDate = "",
+    expiresAt,
+    actionUrl = "",
+    iosAppUrl = "",
+    androidAppUrl = "",
+  }) {
+    const QRCode = require("qrcode");
+    const escape = this.escapeHtml;
+    const formatDateOnly = (iso) => {
+      if (!iso) return "";
+      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso));
+      return m ? `${m[3]}/${m[2]}/${m[1]}` : String(iso);
+    };
+    const expiresText = new Intl.DateTimeFormat("vi-VN", {
+      timeZone: "Asia/Ho_Chi_Minh",
+      dateStyle: "long",
+      timeStyle: "short",
+    }).format(new Date(expiresAt));
+    const internshipRange =
+      startDate && endDate
+        ? `${formatDateOnly(startDate)} – ${formatDateOnly(endDate)}`
+        : startDate
+          ? `Từ ${formatDateOnly(startDate)}`
+          : "";
+
+    const resolvedIosUrl = String(
+      iosAppUrl || process.env.MOBILE_IOS_APP_URL || "https://apps.apple.com",
+    ).trim();
+    const resolvedAndroidUrl = String(
+      androidAppUrl ||
+        process.env.MOBILE_ANDROID_APP_URL ||
+        "https://play.google.com",
+    ).trim();
+    const cleanWebUrl = String(actionUrl || "").trim();
+
+    const attachments = [];
+    let hasIosQr = false;
+    let hasAndroidQr = false;
+    try {
+      const [iosBuf, androidBuf] = await Promise.all([
+        QRCode.toBuffer(resolvedIosUrl, {
+          type: "png",
+          width: 168,
+          margin: 1,
+          color: { dark: "#111827", light: "#FFFFFF" },
+        }),
+        QRCode.toBuffer(resolvedAndroidUrl, {
+          type: "png",
+          width: 168,
+          margin: 1,
+          color: { dark: "#111827", light: "#FFFFFF" },
+        }),
+      ]);
+      attachments.push(
+        {
+          filename: "picare-ios-qr.png",
+          content: iosBuf,
+          cid: "picare-intern-qr-ios",
+          contentType: "image/png",
+        },
+        {
+          filename: "picare-android-qr.png",
+          content: androidBuf,
+          cid: "picare-intern-qr-android",
+          contentType: "image/png",
+        },
+      );
+      hasIosQr = true;
+      hasAndroidQr = true;
+    } catch (qrErr) {
+      console.warn(
+        "[MAIL] Could not generate intern app QR buffers:",
+        qrErr.message,
+      );
+    }
+
+    const subject = "Thư mời tham gia Picare Office — Thực tập sinh";
+    const year = new Date().getFullYear();
+    const preheader = `Công ty TNHH Picare Việt Nam mời ${recipientName} kích hoạt tài khoản Thực tập sinh trên Picare Office (${departmentName}).`;
+    const footer = `© ${year} Công ty TNHH Picare Việt Nam — Đây là email tự động từ hệ thống Picare Office, vui lòng không phản hồi.`;
+
+    const qrBlockHtml =
+      hasIosQr && hasAndroidQr
+        ? [
+            '<table role="presentation" style="width:100%;border-collapse:collapse;margin:16px 0 22px">',
+            "<tr>",
+            '<td style="width:50%;padding:12px;text-align:center;border:1px solid #e4e4e7;border-radius:10px">',
+            '<img src="cid:picare-intern-qr-ios" alt="QR Tải ứng dụng Picare Office trên iOS" width="132" height="132" style="display:block;margin:0 auto 8px;border:0" />',
+            '<div style="font-size:13px;font-weight:500;color:#111827">Tải ứng dụng iOS</div>',
+            `<a href="${escape(resolvedIosUrl)}" style="font-size:12px;color:#52525b;text-decoration:underline">App Store</a>`,
+            "</td>",
+            '<td style="width:12px"></td>',
+            '<td style="width:50%;padding:12px;text-align:center;border:1px solid #e4e4e7;border-radius:10px">',
+            '<img src="cid:picare-intern-qr-android" alt="QR Tải ứng dụng Picare Office trên Android" width="132" height="132" style="display:block;margin:0 auto 8px;border:0" />',
+            '<div style="font-size:13px;font-weight:500;color:#111827">Tải ứng dụng Android</div>',
+            `<a href="${escape(resolvedAndroidUrl)}" style="font-size:12px;color:#52525b;text-decoration:underline">Google Play</a>`,
+            "</td>",
+            "</tr>",
+            "</table>",
+          ].join("")
+        : "";
+
+    const webCtaHtml = cleanWebUrl
+      ? [
+          '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 20px">',
+          "<tr><td>",
+          `<a href="${escape(cleanWebUrl)}" style="display:block;width:100%;box-sizing:border-box;padding:13px 20px;background-color:#141416;color:#ffffff;text-decoration:none;text-align:center;font-size:14.5px;font-weight:500;border-radius:10px">Thiết lập tài khoản trên trình duyệt Web</a>`,
+          "</td></tr>",
+          "</table>",
+        ].join("")
+      : "";
+
+    const html = [
+      '<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
+      '<body style="margin:0;padding:0;background-color:#ffffff;color:#18181b">',
+      `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all">${escape(preheader)}</div>`,
+      "<div style=\"max-width:580px;margin:0 auto;padding:36px 24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14.5px;line-height:1.68;color:#3f3f46\">",
+      '<div style="padding-bottom:16px;margin-bottom:26px;border-bottom:1px solid #e5e7eb;font-size:14px;font-weight:500;color:#111827">Picare Việt Nam · Picare Office</div>',
+      `<h1 style="margin:0 0 18px;font-size:21px;font-weight:500;line-height:1.35;color:#111827">${escape(subject)}</h1>`,
+      `<p style="margin:0 0 14px">Xin chào <span style="color:#111827">${escape(recipientName)}</span>,</p>`,
+      '<p style="margin:0 0 18px">Chào mừng bạn gia nhập kỳ thực tập tại <span style="color:#111827">Công ty TNHH Picare Việt Nam</span>. Bộ phận Nhân sự gửi bạn thông tin tài khoản và mã khóa bảo mật để kích hoạt sử dụng hệ thống Picare Office.</p>',
+      '<table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 22px;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb;font-size:13.5px">',
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;width:38%">Đơn vị</td>',
+      '<td style="padding:10px 0;text-align:right;color:#111827">Công ty TNHH Picare Việt Nam</td>',
+      "</tr>",
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Phòng ban</td>',
+      `<td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(departmentName)}</td>`,
+      "</tr>",
+      position
+        ? `<tr><td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Vị trí thực tập</td><td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(position)}</td></tr>`
+        : "",
+      internshipRange
+        ? `<tr><td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Thời gian thực tập</td><td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(internshipRange)}</td></tr>`
+        : "",
+      inviterName
+        ? `<tr><td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Người gửi lời mời</td><td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(inviterName)}</td></tr>`
+        : "",
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Email đăng nhập</td>',
+      `<td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">${escape(accountEmail)}</td>`,
+      "</tr>",
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Mật khẩu khởi tạo</td>',
+      `<td style="padding:10px 0;text-align:right;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;color:#111827;border-top:1px solid #f4f4f5;user-select:all;-webkit-user-select:all">${escape(tempPassword)}</td>`,
+      "</tr>",
+      "<tr>",
+      '<td style="padding:10px 0;color:#71717a;border-top:1px solid #f4f4f5">Thời hạn kích hoạt</td>',
+      `<td style="padding:10px 0;text-align:right;color:#111827;border-top:1px solid #f4f4f5">Đến ${escape(expiresText)}</td>`,
+      "</tr>",
+      "</table>",
+      '<p style="margin:0 0 18px">Bạn chưa thể đăng nhập trực tiếp bằng email và mật khẩu khởi tạo ở trên trước khi hoàn tất bước kích hoạt. Sau khi đặt lại mật khẩu mới, ký chữ ký cá nhân và xác nhận Nội quy Bảo mật Thông tin, bạn mới có thể đăng nhập vào Picare Office bình thường.</p>',
+      webCtaHtml,
+      '<p style="margin:0 0 8px">Để kích hoạt trên điện thoại, vui lòng quét mã QR bên dưới để tải ứng dụng <span style="color:#111827">Picare Office</span> (iOS / Android):</p>',
+      qrBlockHtml,
+      '<p style="margin:0 0 10px">Sau khi mở ứng dụng, vui lòng chọn mục <span style="color:#111827">Nhân viên mới / Thực tập sinh</span> và dán mã khóa bảo mật riêng của bạn bên dưới:</p>',
+      `<div style="margin:0 0 22px;padding:14px 16px;background-color:#f4f4f5;border:1px solid #d4d4d8;border-radius:10px;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:13px;line-height:1.55;color:#111827;word-break:break-all;user-select:all;-webkit-user-select:all">${escape(encryptedJoinKey)}</div>`,
+      `<div style="padding-left:12px;border-left:2px solid #d4d4d8;font-size:12.5px;line-height:1.6;color:#71717a;margin:0 0 24px">Mã khóa này được mã hóa định danh riêng cho bạn, chỉ sử dụng một lần và có hiệu lực đến ${escape(expiresText)} (giờ Việt Nam). Vui lòng không chia sẻ mã khóa hoặc mật khẩu khởi tạo cho người khác.</div>`,
+      '<p style="margin:0 0 24px;color:#18181b">Chúc bạn có một kỳ thực tập thật nhiều trải nghiệm và ý nghĩa!<br><span style="color:#111827">Bộ phận Nhân sự — Picare Việt Nam</span></p>',
+      `<div style="padding-top:18px;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.6;color:#a1a1aa">${escape(footer)}</div>`,
+      "</div></body></html>",
+    ].join("");
+
+    const text = [
+      subject,
+      `Xin chào ${recipientName},`,
+      `Chào mừng bạn gia nhập kỳ thực tập tại Công ty TNHH Picare Việt Nam (Phòng ban: ${departmentName}${position ? `, Vị trí: ${position}` : ""}).`,
+      internshipRange ? `Thời gian thực tập: ${internshipRange}` : "",
+      inviterName ? `Người gửi lời mời: ${inviterName}` : "",
+      `Email đăng nhập: ${accountEmail}`,
+      `Mật khẩu khởi tạo: ${tempPassword}`,
+      `Thời hạn kích hoạt: Đến ${expiresText} (giờ Việt Nam)`,
+      "Lưu ý: Bạn chưa thể đăng nhập trực tiếp bằng email và mật khẩu khởi tạo khi chưa hoàn tất bước kích hoạt. Vui lòng mở ứng dụng Picare Office, chọn mục Nhân viên mới / Thực tập sinh và dán mã khóa bên dưới để đặt lại mật khẩu mới, tạo chữ ký cá nhân và xác nhận Nội quy Bảo mật Thông tin.",
+      `Mã khóa kích hoạt (chỉ sử dụng một lần):\n${encryptedJoinKey}`,
+      cleanWebUrl ? `Thiết lập qua trình duyệt Web: ${cleanWebUrl}` : "",
+      `Tải ứng dụng Picare Office:\n- iOS: ${resolvedIosUrl}\n- Android: ${resolvedAndroidUrl}`,
+      "Trân trọng,\nBộ phận Nhân sự — Picare Việt Nam",
+      footer,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    return this.sendMail({
+      to,
+      subject,
+      text,
+      html,
+      attachments,
+      sender: "office",
     });
   }
 
