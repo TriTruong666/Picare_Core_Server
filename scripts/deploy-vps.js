@@ -85,8 +85,11 @@ if (args.has("--help") || args.has("-h")) {
   console.log(`
 Usage: npm run deploy:vps [-- [options]]
 
+Build runs locally on Mac (--platform linux/amd64) and streams the built
+image(s) over SSH to VPS so production VPS spends zero CPU/RAM building.
+
 Options:
-  --dry-run      Run clean/git check, SSH check, syntax/test/build gate only (no push/deploy)
+  --dry-run      Run clean/git, Docker, SSH & CI gate checks only (no push/build/deploy)
   --skip-tests   Skip local syntax/test/build gate (emergency hotfix only)
   --no-push      Skip 'git push origin ${CONFIG.branch}'
   -h, --help     Show this help message
@@ -95,10 +98,12 @@ Environment overrides:
   DEPLOY_SSH_HOST   SSH host alias (default: ${CONFIG.sshHost})
   DEPLOY_SSH_KEY    Path to SSH private key (default: ${CONFIG.sshKey})
   DEPLOY_BRANCH     Branch to deploy (default: ${CONFIG.branch})
+  DEPLOY_PLATFORM   Target Docker platform (default: linux/amd64)
 `);
   process.exit(0);
 }
 
+const TARGET_PLATFORM = process.env.DEPLOY_PLATFORM || "linux/amd64";
 const USE_COLOR = process.stdout.isTTY && !process.env.NO_COLOR;
 const c = {
   bold: (s) => (USE_COLOR ? `\x1b[1m${s}\x1b[0m` : s),
@@ -173,7 +178,7 @@ const getSshBaseArgs = () => {
     "-o",
     "ServerAliveInterval=30",
     "-o",
-    "ServerAliveCountMax=6",
+    "ServerAliveCountMax=10",
   );
   return sshArgs;
 };
@@ -184,18 +189,29 @@ const sshCapture = (remoteCommand) => {
   return runCapture("ssh", [...getSshBaseArgs(), CONFIG.sshHost, remoteCommand]);
 };
 
+const sshBashCapture = (scriptContent, scriptArgs = []) => {
+  const remoteCmd = ["bash", "-s", "--", ...scriptArgs.map(shellQuote)].join(
+    " ",
+  );
+  const sshArgs = [...getSshBaseArgs(), CONFIG.sshHost, remoteCmd];
+  const result = spawnSync("ssh", sshArgs, {
+    cwd: REPO_ROOT,
+    input: scriptContent,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`Remote SSH script failed with exit code ${result.status}`);
+  }
+  return (result.stdout || "").trim();
+};
+
 const sshBashInherit = (scriptContent, scriptArgs = []) => {
-  const remoteCmd = [
-    "bash",
-    "-s",
-    "--",
-    ...scriptArgs.map(shellQuote),
-  ].join(" ");
-  const sshArgs = [
-    ...getSshBaseArgs(),
-    CONFIG.sshHost,
-    remoteCmd,
-  ];
+  const remoteCmd = ["bash", "-s", "--", ...scriptArgs.map(shellQuote)].join(
+    " ",
+  );
+  const sshArgs = [...getSshBaseArgs(), CONFIG.sshHost, remoteCmd];
   const result = spawnSync("ssh", sshArgs, {
     cwd: REPO_ROOT,
     input: scriptContent,
@@ -260,26 +276,6 @@ const serializeDotEnv = (envMap) => {
   );
 };
 
-const uploadFileToVps = (remotePath, content) => {
-  const sshArgs = [
-    ...getSshBaseArgs(),
-    CONFIG.sshHost,
-    `umask 077 && cat > '${remotePath}'`,
-  ];
-  const result = spawnSync("ssh", sshArgs, {
-    cwd: REPO_ROOT,
-    input: content,
-    stdio: ["pipe", "inherit", "pipe"],
-    encoding: "utf8",
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(
-      `Failed uploading file to ${remotePath}: ${(result.stderr || "").trim()}`,
-    );
-  }
-};
-
 const collectJsFiles = (targetPaths) => {
   const files = [];
   const walk = (entryPath) => {
@@ -301,12 +297,59 @@ const collectJsFiles = (targetPaths) => {
   return files.sort();
 };
 
-const uploadGitArchiveToVps = (remoteBuildDir) => {
+const extractGitArchiveLocal = (targetDir) => {
+  return new Promise((resolve, reject) => {
+    const gitArchive = spawn("git", ["archive", "--format=tar", "HEAD"], {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const tar = spawn("tar", ["-xf", "-", "-C", targetDir], {
+      stdio: ["pipe", "inherit", "pipe"],
+    });
+    let errText = "";
+    gitArchive.stderr.on("data", (d) => (errText += d.toString()));
+    tar.stderr.on("data", (d) => (errText += d.toString()));
+    gitArchive.stdout.pipe(tar.stdin);
+
+    const exits = { git: null, tar: null };
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (err) return reject(err);
+      resolve();
+    };
+    const checkDone = () => {
+      if (exits.git === null || exits.tar === null) return;
+      if (exits.git !== 0 || exits.tar !== 0) {
+        return finish(
+          new Error(
+            `git archive extract failed (git=${exits.git}, tar=${exits.tar}): ${errText.trim()}`,
+          ),
+        );
+      }
+      finish();
+    };
+    gitArchive.on("error", finish);
+    tar.on("error", finish);
+    gitArchive.on("close", (code) => {
+      exits.git = code;
+      checkDone();
+    });
+    tar.on("close", (code) => {
+      exits.tar = code;
+      checkDone();
+    });
+  });
+};
+
+const streamImagesToVps = (imageTags) => {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     let totalBytes = 0;
+    let lastReportAt = start;
 
-    const gitArchive = spawn("git", ["archive", "--format=tar", "HEAD"], {
+    const dockerSave = spawn("docker", ["save", ...imageTags], {
       cwd: REPO_ROOT,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -315,24 +358,39 @@ const uploadGitArchiveToVps = (remoteBuildDir) => {
     });
     const ssh = spawn(
       "ssh",
-      [...getSshBaseArgs(), CONFIG.sshHost, `tar -xzf - -C '${remoteBuildDir}'`],
+      [...getSshBaseArgs(), CONFIG.sshHost, "gzip -dc | docker load"],
       {
         stdio: ["pipe", "inherit", "pipe"],
       },
     );
 
     let errText = "";
-    gitArchive.stderr.on("data", (d) => (errText += d.toString()));
+    dockerSave.stderr.on("data", (d) => (errText += d.toString()));
     gzip.stderr.on("data", (d) => (errText += d.toString()));
-    ssh.stderr.on("data", (d) => (errText += d.toString()));
+    ssh.stderr.on("data", (d) => {
+      const text = d.toString();
+      errText += text;
+      process.stderr.write(text);
+    });
 
-    gitArchive.stdout.pipe(gzip.stdin);
+    dockerSave.stdout.pipe(gzip.stdin);
     gzip.stdout.on("data", (chunk) => {
       totalBytes += chunk.length;
+      const now = Date.now();
+      if (now - lastReportAt >= 3000) {
+        lastReportAt = now;
+        const elapsedSec = Math.max(0.1, (now - start) / 1000);
+        const speed = totalBytes / elapsedSec;
+        console.log(
+          c.dim(
+            `  Streaming to ${CONFIG.sshHost}: ${formatBytes(totalBytes)} (${formatBytes(speed)}/s)...`,
+          ),
+        );
+      }
     });
     gzip.stdout.pipe(ssh.stdin);
 
-    const exits = { git: null, gzip: null, ssh: null };
+    const exits = { save: null, gzip: null, ssh: null };
     let settled = false;
     const finish = (err) => {
       if (settled) return;
@@ -340,24 +398,24 @@ const uploadGitArchiveToVps = (remoteBuildDir) => {
       if (err) return reject(err);
       resolve({ bytes: totalBytes, elapsedMs: Date.now() - start });
     };
-
     const checkDone = () => {
-      if (exits.git === null || exits.gzip === null || exits.ssh === null) return;
-      if (exits.git !== 0 || exits.gzip !== 0 || exits.ssh !== 0) {
+      if (exits.save === null || exits.gzip === null || exits.ssh === null)
+        return;
+      if (exits.save !== 0 || exits.gzip !== 0 || exits.ssh !== 0) {
         return finish(
           new Error(
-            `Archive upload failed (git=${exits.git}, gzip=${exits.gzip}, ssh=${exits.ssh}): ${errText.trim()}`,
+            `Image transfer failed (save=${exits.save}, gzip=${exits.gzip}, ssh=${exits.ssh}): ${errText.trim()}`,
           ),
         );
       }
       finish();
     };
 
-    gitArchive.on("error", finish);
+    dockerSave.on("error", finish);
     gzip.on("error", finish);
     ssh.on("error", finish);
-    gitArchive.on("close", (code) => {
-      exits.git = code;
+    dockerSave.on("close", (code) => {
+      exits.save = code;
       checkDone();
     });
     gzip.on("close", (code) => {
@@ -371,91 +429,131 @@ const uploadGitArchiveToVps = (remoteBuildDir) => {
   });
 };
 
-const REMOTE_BUILD_SCRIPT = [
+const cleanupLocalImages = (resolvedBuilds, keepLocal = 2) => {
+  let removed = 0;
+  for (const b of resolvedBuilds) {
+    let keepId = "";
+    try {
+      keepId = runCapture("docker", [
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}}",
+        b.imageTag,
+      ]);
+    } catch {
+      continue;
+    }
+    let out = "";
+    try {
+      out = runCapture("docker", [
+        "images",
+        b.imageRepo,
+        "--format",
+        "{{.CreatedAt}}|{{.Tag}}",
+      ]);
+    } catch {
+      continue;
+    }
+    const rows = out
+      .split(/\r?\n/)
+      .filter((line) => line.includes("|"))
+      .map((line) => {
+        const idx = line.indexOf("|");
+        return [line.slice(0, idx), line.slice(idx + 1)];
+      })
+      .filter(
+        ([, tag]) =>
+          tag.startsWith("vps-") &&
+          tag !== "vps-latest" &&
+          tag !== "vps-rollback-prev",
+      )
+      .sort((a, bRow) => bRow[0].localeCompare(a[0]));
+
+    for (const [, tag] of rows.slice(keepLocal)) {
+      const ref = `${b.imageRepo}:${tag}`;
+      try {
+        const oldId = runCapture("docker", [
+          "image",
+          "inspect",
+          "--format",
+          "{{.Id}}",
+          ref,
+        ]);
+        if (oldId && oldId !== keepId) {
+          spawnSync("docker", ["rmi", ref], { stdio: "ignore" });
+          removed += 1;
+        }
+      } catch {
+        // Ignore already-removed tags
+      }
+    }
+  }
+  return removed;
+};
+
+const readSyncFilesFromGitHead = (relPaths) => {
+  const items = [];
+  for (const rel of relPaths || []) {
+    try {
+      const buf = execFileSync("git", ["show", `HEAD:${rel}`], {
+        cwd: REPO_ROOT,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      items.push({ rel, contentB64: buf.toString("base64") });
+    } catch {
+      // Optional sync file not present in repo
+    }
+  }
+  return items;
+};
+
+// Runs BEFORE `docker load` so re-deploying the exact same commit SHA never loses
+// the currently-running container's rollback image reference.
+const REMOTE_SNAPSHOT_ROLLBACK_SCRIPT = [
   'set -Eeuo pipefail',
+  'SERVICES_B64=$1',
+  'python3 - "$SERVICES_B64" <<\'PY\'',
+  'import base64, json, subprocess, sys',
   '',
-  'BUILD_DIR=$1',
-  'BUILD_SPECS_B64=$2',
-  'BUILD_ARG_KEYS_CSV=$3',
-  'FULL_SHA=$4',
-  'GIT_REMOTE=$5',
-  'DEPLOY_AT=$6',
-  '',
-  '[[ "$BUILD_DIR" =~ ^/tmp/picare-deploy-[A-Za-z0-9._-]+$ ]] || { echo "Invalid BUILD_DIR: $BUILD_DIR" >&2; exit 2; }',
-  '[[ -f "$BUILD_DIR/Dockerfile" ]] || { echo "Missing Dockerfile in archive" >&2; exit 2; }',
-  '',
-  'echo "Build context: $BUILD_DIR"',
-  'echo "Host arch:     $(uname -m)"',
-  '',
-  'python3 - "$BUILD_DIR" "$BUILD_SPECS_B64" "$BUILD_ARG_KEYS_CSV" "$FULL_SHA" "$GIT_REMOTE" "$DEPLOY_AT" <<\'PY\'',
-  'import base64, json, os, subprocess, sys',
-  '',
-  'build_dir, specs_b64, arg_keys_csv, full_sha, git_remote, deploy_at = sys.argv[1:7]',
-  'specs = json.loads(base64.b64decode(specs_b64).decode("utf-8"))',
-  'arg_keys = [k for k in arg_keys_csv.split(",") if k]',
-  '',
-  'env = os.environ.copy()',
-  'env["DOCKER_BUILDKIT"] = "1"',
-  'env_file = os.path.join(build_dir, ".env.production")',
-  'if os.path.isfile(env_file):',
-  '    with open(env_file, "r", encoding="utf-8") as f:',
-  '        for raw in f:',
-  '            line = raw.strip()',
-  '            if not line or line.startswith("#") or "=" not in line:',
-  '                continue',
-  '            k, v = line.split("=", 1)',
-  '            k = k.strip()',
-  '            v = v.strip()',
-  '            if k:',
-  '                env[k] = v',
-  '',
-  'for idx, spec in enumerate(specs, start=1):',
-  '    target = spec.get("target")',
-  '    image_tag = spec["imageTag"]',
-  '    image_latest = spec["imageLatest"]',
-  '    target_label = target or "default"',
-  '    print(f"\\n--- Docker build {idx}/{len(specs)}: target={target_label} -> {image_tag} ---", flush=True)',
-  '    cmd = [',
-  '        "docker", "build",',
-  '        "--progress=plain",',
-  '        "--label", f"org.opencontainers.image.revision={full_sha}",',
-  '        "--label", f"org.opencontainers.image.source={git_remote}",',
-  '        "--label", "com.picare.deploy.mode=deploy-vps",',
-  '        "--label", f"com.picare.deploy.at={deploy_at}",',
-  '    ]',
-  '    if target:',
-  '        cmd.extend(["--target", target])',
-  '    for key in arg_keys:',
-  '        cmd.extend(["--build-arg", key])',
-  '    cmd.extend(["-t", image_tag, "-t", image_latest, "-f", os.path.join(build_dir, "Dockerfile"), build_dir])',
-  '    res = subprocess.run(cmd, env=env)',
-  '    if res.returncode != 0:',
-  '        sys.exit(res.returncode)',
-  '    img_id = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", image_tag], text=True).strip()',
-  '    img_size = int(subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Size}}", image_tag], text=True).strip())',
-  '    print(f"[OK] Built {image_tag} ({img_size / 1048576:.1f} MB) id={img_id}", flush=True)',
+  'services = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))',
+  'snapshot = {}',
+  'tagged = set()',
+  'for svc in services:',
+  '    cname = svc["container"]',
+  '    r = subprocess.run(["docker", "inspect", "--format", "{{.Image}}|{{.Config.Image}}", cname], text=True, capture_output=True)',
+  '    if r.returncode != 0 or "|" not in r.stdout:',
+  '        continue',
+  '    pid, pref = r.stdout.strip().split("|", 1)',
+  '    img_exists = subprocess.run(["docker", "image", "inspect", pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0',
+  '    if img_exists:',
+  '        rb = svc["rollbackTag"]',
+  '        if rb not in tagged:',
+  '            subprocess.run(["docker", "image", "tag", pid, rb], check=True, stdout=subprocess.DEVNULL)',
+  '            tagged.add(rb)',
+  '        snapshot[cname] = {"id": pid, "ref": pref, "rollbackReady": True}',
+  '    else:',
+  '        snapshot[cname] = {"id": pid, "ref": pref, "rollbackReady": False}',
+  'print(json.dumps(snapshot))',
   'PY',
 ].join("\n");
 
 const REMOTE_DEPLOY_SCRIPT = [
   'set -Eeuo pipefail',
   '',
-  'BUILD_DIR=$1',
-  'DEPLOY_SPEC_B64=$2',
+  'DEPLOY_SPEC_B64=$1',
   '',
-  '[[ "$BUILD_DIR" =~ ^/tmp/picare-deploy-[A-Za-z0-9._-]+$ ]] || { echo "Invalid BUILD_DIR: $BUILD_DIR" >&2; exit 2; }',
+  'python3 - "$DEPLOY_SPEC_B64" <<\'PY\'',
+  'import base64, fcntl, json, os, shutil, subprocess, sys, tempfile, time',
   '',
-  'python3 - "$BUILD_DIR" "$DEPLOY_SPEC_B64" <<\'PY\'',
-  'import base64, fcntl, filecmp, json, os, shutil, subprocess, sys, tempfile, time',
-  '',
-  'build_dir = sys.argv[1]',
-  'spec = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))',
+  'spec = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))',
   '',
   'remote_dir = spec["remoteDir"]',
   'compose_file = spec["composeFile"]',
   'compose_project = spec["composeProject"]',
   'services = spec["services"]',
   'builds = spec["builds"]',
+  'prev_snapshot = spec.get("prevSnapshot") or {}',
   'deploy_env = spec["deployEnv"]',
   'rollback_env = spec["rollbackEnv"]',
   'infra_compose = spec.get("infraCompose")',
@@ -499,45 +597,49 @@ const REMOTE_DEPLOY_SCRIPT = [
   '',
   'new_image_ids = {}',
   'for b in builds:',
-  '    img_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", b["imageTag"]], capture=True).stdout.strip()',
+  '    info = run(["docker", "image", "inspect", "--format", "{{.Id}}|{{.Architecture}}|{{.Os}}", b["imageTag"]], capture=True).stdout.strip()',
+  '    img_id, arch, os_name = info.split("|", 2)',
+  '    if arch != "amd64" or os_name != "linux":',
+  '        sys.exit(f"Loaded image {b[\'imageTag\']} has wrong platform {os_name}/{arch} (expected linux/amd64)")',
+  '    run(["docker", "image", "tag", b["imageTag"], b["imageLatest"]])',
   '    new_image_ids[b["imageRepo"]] = img_id',
+  '    print(f"[OK] Verified loaded image on VPS: {b[\'imageTag\']} ({os_name}/{arch}, {img_id[:19]})", flush=True)',
   '',
   'prev_images = {}',
   'has_rollback = False',
-  'tagged_rollback_repos = set()',
   'for svc in services:',
   '    cname = svc["container"]',
-  '    r = run(["docker", "inspect", "--format", "{{.Image}}|{{.Config.Image}}", cname], check=False, capture=True)',
-  '    if r.returncode == 0 and "|" in r.stdout:',
-  '        pid, pref = r.stdout.strip().split("|", 1)',
-  '        prev_images[cname] = pid',
-  '        print(f"Previous {cname}: {pref} ({pid[:19]})", flush=True)',
-  '        if svc["rollbackTag"] not in tagged_rollback_repos:',
-  '            run(["docker", "image", "tag", pid, svc["rollbackTag"]])',
-  '            tagged_rollback_repos.add(svc["rollbackTag"])',
-  '        has_rollback = True',
+  '    snap = prev_snapshot.get(cname)',
+  '    if snap:',
+  '        print(f"Previous {cname}: {snap[\'ref\']} ({snap[\'id\'][:19]}, rollback_ready={snap[\'rollbackReady\']})", flush=True)',
+  '        if snap.get("rollbackReady"):',
+  '            prev_images[cname] = snap["id"]',
+  '            has_rollback = True',
   '    else:',
   '        print(f"No existing container found for {cname} (fresh start).", flush=True)',
   '',
   'backup_files = []',
-  'for rel in sync_files:',
-  '    src = os.path.join(build_dir, rel)',
+  'for item in sync_files:',
+  '    rel = item["rel"]',
+  '    data = base64.b64decode(item["contentB64"])',
   '    dst = os.path.join(remote_dir, rel)',
-  '    if not os.path.isfile(src):',
-  '        continue',
   '    if os.path.isfile(dst):',
-  '        if not filecmp.cmp(src, dst, shallow=False):',
+  '        with open(dst, "rb") as ef:',
+  '            existing = ef.read()',
+  '        if existing != data:',
   '            bak = dst + ".deploy-bak"',
   '            shutil.copy2(dst, bak)',
   '            backup_files.append(rel)',
-  '            shutil.copyfile(src, dst)',
-  '            print(f"Updated {rel} from git archive (backup saved).", flush=True)',
+  '            with open(dst, "wb") as wf:',
+  '                wf.write(data)',
+  '            print(f"Updated {rel} from git HEAD (backup saved).", flush=True)',
   '        else:',
   '            print(f"Config file {rel} unchanged.", flush=True)',
   '    else:',
   '        os.makedirs(os.path.dirname(dst), exist_ok=True)',
-  '        shutil.copyfile(src, dst)',
-  '        print(f"Created {rel} from git archive.", flush=True)',
+  '        with open(dst, "wb") as wf:',
+  '            wf.write(data)',
+  '        print(f"Created {rel} from git HEAD.", flush=True)',
   '',
   'if infra_compose:',
   '    infra_proj = infra_compose["project"]',
@@ -625,7 +727,7 @@ const REMOTE_DEPLOY_SCRIPT = [
   '        if os.path.isfile(bak):',
   '            os.replace(bak, os.path.join(remote_dir, rel))',
   '            print(f"Restored backup of {rel}", file=sys.stderr, flush=True)',
-  '    if has_rollback:',
+  '    if has_rollback and all(run(["docker", "image", "inspect", svc["rollbackTag"]], check=False, capture=True).returncode == 0 for svc in services):',
   '        print("Rolling back service(s) to previous image(s)...", file=sys.stderr, flush=True)',
   '        wt = health.get("timeoutSec") if health["mode"] == "compose-wait" else None',
   '        r = compose_up(rollback_env, wait_timeout=wt)',
@@ -704,50 +806,50 @@ const REMOTE_DEPLOY_SCRIPT = [
   '            if run(["docker", "rmi", old_ref], check=False, capture=True).returncode == 0:',
   '                removed += 1',
   'run(["docker", "image", "prune", "-f"], check=False, capture=True)',
-  'print(f"[OK] Cleanup complete (removed {removed} old deploy tag(s); keeping latest {keep_images} per image).", flush=True)',
+  'print(f"[OK] VPS cleanup complete (removed {removed} old deploy tag(s); keeping latest {keep_images} per image).", flush=True)',
   '',
   'ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())',
   'imgs_summary = ",".join(b["imageTag"] for b in builds)',
   'with open(os.path.join(remote_dir, ".deploy-history.log"), "a", encoding="utf-8") as hf:',
-  '    hf.write(f"{ts} | status=SUCCESS | commit={short_sha} ({full_sha}) | images={imgs_summary} | actor={actor} | from={local_host}\\n")',
-  'log_sys(f"app={app_label} status=SUCCESS commit={short_sha} images={imgs_summary} actor={actor}")',
+  '    hf.write(f"{ts} | status=SUCCESS | mode=local-mac-build | commit={short_sha} ({full_sha}) | images={imgs_summary} | actor={actor} | from={local_host}\\n")',
+  'log_sys(f"app={app_label} status=SUCCESS mode=local-mac-build commit={short_sha} images={imgs_summary} actor={actor}")',
   'PY',
 ].join("\n");
 
 async function main() {
   const startedAt = Date.now();
   const TOTAL_STEPS = 7;
-  let remoteBuildDir = null;
+  let localBuildDir = null;
 
-  const cleanupRemoteBuildDir = () => {
-    if (!remoteBuildDir) return;
-    const dirToDelete = remoteBuildDir;
-    remoteBuildDir = null;
+  const cleanupLocalBuildDir = () => {
+    if (!localBuildDir) return;
+    const dirToDelete = localBuildDir;
+    localBuildDir = null;
     try {
-      sshCapture(`rm -rf '${dirToDelete}'`);
+      fs.rmSync(dirToDelete, { recursive: true, force: true });
     } catch {
       // Best-effort cleanup
     }
   };
 
   const onSignal = (signal) => {
-    console.error(`\nReceived ${signal}, cleaning up temporary files on VPS...`);
-    cleanupRemoteBuildDir();
+    console.error(`\nReceived ${signal}, cleaning up local temp build directory...`);
+    cleanupLocalBuildDir();
     process.exit(130);
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
   console.log(c.bold("================================================================"));
-  console.log(c.bold(`  DEPLOY TO VPS  |  ${CONFIG.appName}`));
+  console.log(c.bold(`  DEPLOY TO VPS (MAC BUILD)  |  ${CONFIG.appName}`));
   console.log(c.bold("================================================================"));
   if (DRY_RUN) warn("Running in --dry-run mode (no push, build, or VPS changes).");
 
   try {
     // -----------------------------------------------------------------------
-    // [1/7] CLEAN & GIT CHECK + SSH PREFLIGHT
+    // [1/7] CLEAN, GIT, LOCAL DOCKER & SSH PREFLIGHT
     // -----------------------------------------------------------------------
-    stepBanner(1, TOTAL_STEPS, "Clean, Git & SSH preflight check");
+    stepBanner(1, TOTAL_STEPS, "Clean, Git, local Docker & SSH preflight check");
 
     const insideGit = runCapture("git", ["rev-parse", "--is-inside-work-tree"]);
     if (insideGit !== "true") fail("Current directory is not a git repository.");
@@ -803,6 +905,18 @@ async function main() {
     if (buildEnvKeys.length > 0) {
       ok(`Resolved build env keys: ${buildEnvKeys.join(", ")}`);
     }
+
+    let localDockerVersion;
+    try {
+      localDockerVersion = runCapture("docker", [
+        "info",
+        "--format",
+        "{{.ServerVersion}} ({{.Architecture}})",
+      ]);
+    } catch {
+      fail("Local Docker Desktop is not running. Start Docker Desktop on your Mac and retry.");
+    }
+    ok(`Local Docker ready: v${localDockerVersion} -> target ${TARGET_PLATFORM}`);
 
     const vpsInfo = sshCapture("printf '%s | %s' \"$(hostname)\" \"$(uname -m)\"");
     ok(`SSH connected to '${CONFIG.sshHost}' (${vpsInfo}).`);
@@ -881,8 +995,9 @@ async function main() {
       console.log(`\n${c.green("[DRY-RUN OK]")} Preflight & CI checks passed.`);
       console.log(`  Would push:   origin/${CONFIG.branch} (${ahead} commit(s) ahead)`);
       for (const b of resolvedBuilds) {
-        console.log(`  Would build:  ${b.imageTag}${b.target ? ` (target: ${b.target})` : ""}`);
+        console.log(`  Would build:  ${b.imageTag} locally on Mac (${TARGET_PLATFORM})${b.target ? ` [target: ${b.target}]` : ""}`);
       }
+      console.log(`  Would stream: docker save | gzip -> ssh ${CONFIG.sshHost} docker load`);
       console.log(`  Would deploy: ${resolvedServices.map((s) => s.service).join(", ")} in ${CONFIG.remoteDir}`);
       console.log(`  Public check: ${CONFIG.publicHealthUrl || "(none)"}`);
       return;
@@ -910,64 +1025,124 @@ async function main() {
     }
 
     // -----------------------------------------------------------------------
-    // [4/7] UPLOAD CLEAN GIT ARCHIVE TO VPS
-    // -----------------------------------------------------------------------
-    stepBanner(4, TOTAL_STEPS, "Stream clean Git archive to VPS");
-    const slug = CONFIG.composeProject.replace(/[^a-z0-9-]+/gi, "-").toLowerCase();
-    remoteBuildDir = sshCapture(`mktemp -d '/tmp/picare-deploy-${slug}-XXXXXX'`);
-    if (!/^\/tmp\/picare-deploy-[A-Za-z0-9._-]+$/.test(remoteBuildDir)) {
-      fail(`Unexpected remote build directory: ${remoteBuildDir}`);
-    }
-    const upload = await uploadGitArchiveToVps(remoteBuildDir);
-    ok(
-      `Uploaded git archive (${formatBytes(upload.bytes)}) to ${remoteBuildDir} in ${formatDuration(upload.elapsedMs)}.`,
-    );
-
-    if (buildEnvKeys.length > 0) {
-      uploadFileToVps(
-        `${remoteBuildDir}/.env.production`,
-        serializeDotEnv(buildEnv),
-      );
-      ok(`Injected ephemeral .env.production into build context (${buildEnvKeys.length} key(s)).`);
-    }
-
-    // -----------------------------------------------------------------------
-    // [5/7] BUILD DOCKER IMAGE(S) ON VPS
+    // [4/7] BUILD DOCKER IMAGE(S) LOCALLY ON MAC (linux/amd64)
     // -----------------------------------------------------------------------
     stepBanner(
-      5,
+      4,
       TOTAL_STEPS,
-      `Build Docker image(s) on VPS (${resolvedBuilds.map((b) => b.imageTag).join(", ")})`,
+      `Build Docker image(s) locally on Mac (${TARGET_PLATFORM})`,
     );
     const buildStart = Date.now();
     const deployAt = new Date().toISOString();
-    sshBashInherit(REMOTE_BUILD_SCRIPT, [
-      remoteBuildDir,
-      Buffer.from(JSON.stringify(resolvedBuilds), "utf8").toString("base64"),
-      (CONFIG.buildArgKeys || []).join(","),
-      fullSha,
-      gitRemote,
-      deployAt,
+    const slug = CONFIG.composeProject.replace(/[^a-z0-9-]+/gi, "-").toLowerCase();
+    localBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), `picare-build-${slug}-`));
+    await extractGitArchiveLocal(localBuildDir);
+    if (buildEnvKeys.length > 0) {
+      const envFilePath = path.join(localBuildDir, ".env.production");
+      fs.writeFileSync(envFilePath, serializeDotEnv(buildEnv), { mode: 0o600 });
+      ok(`Prepared clean local build context + ephemeral .env.production (${buildEnvKeys.length} key(s)).`);
+    } else {
+      ok(`Prepared clean local build context from git HEAD (${shortSha}).`);
+    }
+
+    for (let i = 0; i < resolvedBuilds.length; i++) {
+      const b = resolvedBuilds[i];
+      console.log(
+        `\n--- Local Docker build ${i + 1}/${resolvedBuilds.length}: target=${b.target || "default"} -> ${b.imageTag} (${TARGET_PLATFORM}) ---`,
+      );
+      const buildArgs = [
+        "buildx",
+        "build",
+        "--platform",
+        TARGET_PLATFORM,
+        "--provenance=false",
+        "--sbom=false",
+        "--load",
+        "--progress=plain",
+        "--label",
+        `org.opencontainers.image.revision=${fullSha}`,
+        "--label",
+        `org.opencontainers.image.source=${gitRemote}`,
+        "--label",
+        "com.picare.deploy.mode=deploy-vps-local-build",
+        "--label",
+        `com.picare.deploy.at=${deployAt}`,
+      ];
+      if (b.target) buildArgs.push("--target", b.target);
+      for (const key of CONFIG.buildArgKeys || []) {
+        buildArgs.push("--build-arg", key);
+      }
+      buildArgs.push(
+        "-t",
+        b.imageTag,
+        "-t",
+        b.imageLatest,
+        "-f",
+        path.join(localBuildDir, "Dockerfile"),
+        localBuildDir,
+      );
+      runInherit("docker", buildArgs, {
+        env: { ...process.env, ...buildEnv, DOCKER_BUILDKIT: "1" },
+      });
+
+      const inspectLine = runCapture("docker", [
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}}|{{.Architecture}}|{{.Os}}|{{.Size}}",
+        b.imageTag,
+      ]);
+      const [imgId, arch, osName, sizeStr] = inspectLine.split("|");
+      if (arch !== "amd64" || osName !== "linux") {
+        fail(`Built image ${b.imageTag} has unexpected platform ${osName}/${arch} (expected linux/amd64).`);
+      }
+      ok(
+        `Built ${b.imageTag} (${osName}/${arch}, ${formatBytes(Number(sizeStr))}) id=${imgId.slice(0, 19)}`,
+      );
+    }
+    cleanupLocalBuildDir();
+    ok(`Local Mac Docker build completed in ${formatDuration(Date.now() - buildStart)}.`);
+
+    // -----------------------------------------------------------------------
+    // [5/7] SNAPSHOT ROLLBACK ON VPS & STREAM IMAGE(S) OVER SSH
+    // -----------------------------------------------------------------------
+    stepBanner(5, TOTAL_STEPS, `Stream built image(s) from Mac to VPS (${CONFIG.sshHost})`);
+    const prevSnapshotRaw = sshBashCapture(REMOTE_SNAPSHOT_ROLLBACK_SCRIPT, [
+      Buffer.from(JSON.stringify(resolvedServices), "utf8").toString("base64"),
     ]);
-    ok(`Docker build completed in ${formatDuration(Date.now() - buildStart)}.`);
+    const prevSnapshot = prevSnapshotRaw ? JSON.parse(prevSnapshotRaw) : {};
+    ok("Snapshotted current VPS container image(s) for rollback before loading.");
+
+    const imageTagsToTransfer = resolvedBuilds.map((b) => b.imageTag);
+    const transfer = await streamImagesToVps(imageTagsToTransfer);
+    ok(
+      `Transferred & loaded ${imageTagsToTransfer.length} image(s) (${formatBytes(transfer.bytes)} gzipped) in ${formatDuration(transfer.elapsedMs)}.`,
+    );
+
+    const localPruned = cleanupLocalImages(resolvedBuilds, 2);
+    if (localPruned > 0) {
+      ok(`Cleaned up ${localPruned} old local Mac deploy tag(s) (keeping latest 2 per image).`);
+    }
 
     // -----------------------------------------------------------------------
     // [6/7] ATOMIC DEPLOY, HEALTHCHECK, AUTO-ROLLBACK & NGINX RELOAD
     // -----------------------------------------------------------------------
     stepBanner(6, TOTAL_STEPS, "Deploy container(s), verify health & reload Nginx");
     const deployStart = Date.now();
+    const syncFiles = readSyncFilesFromGitHead(CONFIG.syncFiles);
     const deploySpec = {
       remoteDir: CONFIG.remoteDir,
       composeFile: CONFIG.composeFile,
       composeProject: CONFIG.composeProject,
       services: resolvedServices,
       builds: resolvedBuilds,
+      prevSnapshot,
       deployEnv,
       rollbackEnv,
       infraCompose: CONFIG.infraCompose || null,
       requireExistingEnv: CONFIG.requireExistingEnv !== false,
       requiredRemoteFiles: CONFIG.requiredRemoteFiles || [],
-      syncFiles: CONFIG.syncFiles || [],
+      syncFiles,
       health: CONFIG.health,
       noDeps: CONFIG.noDeps !== false,
       nginxContainer: CONFIG.nginxContainer || "",
@@ -979,18 +1154,14 @@ async function main() {
       appLabel: CONFIG.composeProject,
     };
     sshBashInherit(REMOTE_DEPLOY_SCRIPT, [
-      remoteBuildDir,
       Buffer.from(JSON.stringify(deploySpec), "utf8").toString("base64"),
     ]);
     ok(`VPS deployment completed in ${formatDuration(Date.now() - deployStart)}.`);
 
     // -----------------------------------------------------------------------
-    // [7/7] PUBLIC HTTPS VERIFICATION & CLEANUP
+    // [7/7] PUBLIC HTTPS VERIFICATION & FINALIZE
     // -----------------------------------------------------------------------
     stepBanner(7, TOTAL_STEPS, "Verify public HTTPS endpoint & finalize");
-    cleanupRemoteBuildDir();
-    ok("Cleaned up temporary build context on VPS.");
-
     if (CONFIG.publicHealthUrl) {
       const publicBody = runCapture("curl", [
         "-fsSL",
@@ -1008,15 +1179,16 @@ async function main() {
 
     const totalMs = Date.now() - startedAt;
     console.log(`\n${c.bold(c.green("================================================================"))}`);
-    console.log(c.bold(c.green(`  DEPLOY SUCCESSFUL  |  ${CONFIG.appName}`)));
+    console.log(c.bold(c.green(`  DEPLOY SUCCESSFUL (MAC BUILD)  |  ${CONFIG.appName}`)));
     console.log(c.bold(c.green("================================================================")));
     console.log(`  Commit:   ${shortSha} (${commitSubject})`);
+    console.log(`  Platform: ${TARGET_PLATFORM} (built locally on Mac)`);
     console.log(`  Images:   ${resolvedBuilds.map((b) => b.imageTag).join(", ")}`);
     console.log(`  VPS Dir:  ${CONFIG.remoteDir}`);
     console.log(`  Duration: ${formatDuration(totalMs)}`);
     console.log("");
   } catch (error) {
-    cleanupRemoteBuildDir();
+    cleanupLocalBuildDir();
     fail(error.message || String(error));
   }
 }
