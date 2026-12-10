@@ -49,17 +49,26 @@ test("Office uses its own SMTP password and configured From header", async (t) =
   });
   assert.deepEqual(sent.accepted, ["member@example.com"]);
 });
-test("Office mail renders escaped content, Web + Mobile links, flat UI, and uses the configured Office sender", async (t) => {
+test("Office mail renders escaped content, Web + Mobile links, QR codes, encrypted join key, flat monochrome UI (no bold/tracking), and uses the configured Office sender", async (t) => {
+  const sampleJoinKey = `PIC-EMP-${"AbCdEf0123456789_-".repeat(3)}`;
   t.mock.method(MailService, "sendMail", async (mail) => {
     assert.equal(mail.sender, "office");
     assert.equal(mail.mailFromName, undefined);
     assert.match(mail.html, /&lt;script&gt;/);
-    assert.doesNotMatch(mail.html, /<script>|<strong>|box-shadow|•/);
+    assert.doesNotMatch(
+      mail.html,
+      /<script>|<strong>|<b>|font-weight:\s*(600|700|bold)|letter-spacing|text-transform:\s*uppercase|box-shadow|•/i,
+    );
     assert.match(mail.text, /Kính gửi/);
     assert.match(mail.text, /Trân trọng,/);
     assert.match(mail.text, /03 ngày/);
     assert.match(mail.text, /email tự động/);
     assert.match(mail.text, /account@example.com/);
+    assert.ok(mail.html.includes(sampleJoinKey));
+    assert.ok(mail.text.includes(sampleJoinKey));
+    assert.ok(mail.html.includes("cid:picare-office-qr-ios"));
+    assert.ok(mail.html.includes("cid:picare-office-qr-android"));
+    assert.ok(Array.isArray(mail.attachments) && mail.attachments.length === 2);
     assert.ok(mail.html.includes(request.actionUrl));
     assert.ok(
       mail.html.includes(
@@ -71,7 +80,12 @@ test("Office mail renders escaped content, Web + Mobile links, flat UI, and uses
     );
     return { accepted: [mail.to], rejected: [], messageId: "mail-office" };
   });
-  await MailService.sendOfficeInvitationMail(request);
+  await MailService.sendOfficeInvitationMail({
+    ...request,
+    encryptedJoinKey: sampleJoinKey,
+    departmentName: "Phòng Công nghệ",
+    position: "Kỹ sư Phần mềm",
+  });
 });
 test("Office RPC enforces service token, expected domain, expiration and SMTP acceptance", async (t) => {
   const oldSecret = process.env.GRPC_OFFICE_MAIL_SERVICE_TOKEN;
