@@ -69,10 +69,15 @@ async function logDatabaseSchema(queryInterface) {
   }
 }
 
-app.use(morgan("dev"));
+app.use(
+  morgan(config.app.env === "production" ? "tiny" : "dev", {
+    skip: (req) => req.path === "/health",
+  }),
+);
 app.use(cors({ origin: config.cors, credentials: true }));
-app.use(express.json({ limit: maxFileUploadBytes }));
-app.use(express.urlencoded({ limit: maxFileUploadBytes, extended: true }));
+const maxJsonBodyLimit = process.env.MAX_JSON_BODY_LIMIT || "20mb";
+app.use(express.json({ limit: maxJsonBodyLimit }));
+app.use(express.urlencoded({ limit: maxJsonBodyLimit, extended: true }));
 app.use(cookieParser());
 
 app.get("/health", async (req, res) => {
@@ -188,6 +193,10 @@ const startServer = async () => {
       const ChatService = require("./src/services/chat.service");
       await ChatService.ensurePicareGroup();
       console.log("[CHAT]: Đã khởi tạo & đồng bộ nhóm chính thức picare_group.");
+      await ChatService.ensureInternGroup();
+      console.log(
+        "[CHAT]: Đã khởi tạo & đồng bộ nhóm chính thức picare_intern_group.",
+      );
     } catch (chatErr) {
       console.warn(
         "[CHAT]: Không thể khởi tạo nhóm chính thức picare_group khi start server:",
