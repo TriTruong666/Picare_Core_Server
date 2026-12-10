@@ -65,6 +65,11 @@ const seedRBAC = async () => {
         perms: ["manage_stock", "view_orders"],
       },
       {
+        name: "intern",
+        description: "Thực tập sinh Công ty TNHH Picare Việt Nam",
+        perms: ["access_chat", "view_profile"],
+      },
+      {
         name: "default",
         description: "Người dùng mặc định",
         perms: ["view_profile"],

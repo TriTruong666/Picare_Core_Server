@@ -6,6 +6,7 @@ const userRoutes = require("./user.routes");
 const chatRoutes = require("./chat.routes");
 const callRoutes = require("./call.routes");
 const pushTokenRoutes = require("./push_token.routes");
+const settingsRoutes = require("./settings.routes");
 const hubClientRoutes = require("./hub_client.routes");
 const s3Routes = require("./s3.routes");
 const s3FolderRoutes = require("./s3_folder.routes");
@@ -20,6 +21,7 @@ router.use("/users", userRoutes);
 router.use("/chat", chatRoutes);
 router.use("/calls", callRoutes);
 router.use("/push-tokens", pushTokenRoutes);
+router.use("/settings", settingsRoutes);
 router.use("/hub-clients", hubClientRoutes);
 
 router.use("/s3", s3Routes);
