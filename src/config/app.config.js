@@ -85,7 +85,7 @@ const appConfig = {
         parseInt(process.env.AUTH_LOGIN_RATE_LIMIT_WINDOW_SECONDS, 10) ||
         15 * 60,
       maxAttemptsPerIp:
-        parseInt(process.env.AUTH_LOGIN_RATE_LIMIT_MAX_PER_IP, 10) || 50,
+        parseInt(process.env.AUTH_LOGIN_RATE_LIMIT_MAX_PER_IP, 10) || 300,
       maxAttemptsPerAccount:
         parseInt(process.env.AUTH_LOGIN_RATE_LIMIT_MAX_PER_ACCOUNT, 10) || 10,
     },
@@ -102,6 +102,24 @@ const appConfig = {
         parseInt(process.env.AUTH_TRUSTED_IP_TTL_DAYS, 10) || 30,
       maxTrustedIps:
         parseInt(process.env.AUTH_TRUSTED_IP_MAX_RECORDS, 10) || 10,
+    },
+    twoFactor: {
+      issuer: process.env.AUTH_2FA_ISSUER || "Picare Office",
+      encryptionKey:
+        process.env.TWO_FACTOR_ENCRYPTION_KEY ||
+        process.env.AUTH_OTP_SECRET ||
+        process.env.JWT_SECRET ||
+        "",
+      pendingSetupTtlSeconds:
+        parseInt(process.env.AUTH_2FA_PENDING_TTL_SECONDS, 10) || 15 * 60,
+      challengeTtlSeconds:
+        parseInt(process.env.AUTH_2FA_CHALLENGE_TTL_SECONDS, 10) || 5 * 60,
+      maxFailedAttempts:
+        parseInt(process.env.AUTH_2FA_MAX_FAILED_ATTEMPTS, 10) || 5,
+      lockoutMinutes:
+        parseInt(process.env.AUTH_2FA_LOCKOUT_MINUTES, 10) || 15,
+      backupCodeCount:
+        parseInt(process.env.AUTH_2FA_BACKUP_CODE_COUNT, 10) || 8,
     },
   },
 

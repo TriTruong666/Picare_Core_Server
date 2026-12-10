@@ -119,6 +119,18 @@ const ErrorCodes = {
     message: "Đăng nhập thất bại quá nhiều lần, vui lòng thử lại sau",
     statusCode: 429,
   },
+  AUTH_INTERN_SETUP_REQUIRED: {
+    code: "ERR_AUTH_017",
+    message:
+      "Tài khoản thực tập sinh chưa hoàn tất thiết lập. Vui lòng sử dụng Mã khoá kích hoạt trong email để thiết lập tài khoản và đặt lại mật khẩu trước khi đăng nhập.",
+    statusCode: 403,
+  },
+  AUTH_INTERNSHIP_EXPIRED: {
+    code: "ERR_AUTH_018",
+    message:
+      "Thời gian thực tập của bạn tại Công ty TNHH Picare Việt Nam đã kết thúc. Tài khoản đã bị khoá, vui lòng liên hệ Bộ phận Nhân sự (HR) nếu cần hỗ trợ.",
+    statusCode: 403,
+  },
   AUTH_PASSWORD_RESET_INVALID: {
     code: "ERR_AUTH_017",
     message: "Mã OTP khôi phục mật khẩu không chính xác",
@@ -143,6 +155,56 @@ const ErrorCodes = {
     code: "ERR_AUTH_021",
     message: "Đã vượt quá số lần gửi lại mã OTP, vui lòng thử lại từ đầu",
     statusCode: 429,
+  },
+  AUTH_2FA_ALREADY_ENABLED: {
+    code: "ERR_AUTH_022",
+    message: "Xác thực 2 yếu tố (2FA) đã được bật trước đó",
+    statusCode: 409,
+  },
+  AUTH_2FA_NOT_ENABLED: {
+    code: "ERR_AUTH_023",
+    message: "Tài khoản chưa bật xác thực 2 yếu tố (2FA)",
+    statusCode: 400,
+  },
+  AUTH_2FA_SETUP_NOT_FOUND: {
+    code: "ERR_AUTH_024",
+    message: "Phiên thiết lập 2FA đã hết hạn hoặc không tồn tại, vui lòng tạo mã QR mới",
+    statusCode: 400,
+  },
+  AUTH_2FA_INVALID_CODE: {
+    code: "ERR_AUTH_025",
+    message: "Mã xác thực 2FA không chính xác",
+    statusCode: 400,
+  },
+  AUTH_2FA_CODE_REPLAYED: {
+    code: "ERR_AUTH_026",
+    message: "Mã OTP này vừa được sử dụng, vui lòng chờ mã 6 số tiếp theo",
+    statusCode: 400,
+  },
+  AUTH_2FA_LOCKED: {
+    code: "ERR_AUTH_027",
+    message: "Nhập sai mã 2FA quá nhiều lần, vui lòng thử lại sau ít phút",
+    statusCode: 429,
+  },
+  AUTH_2FA_CHALLENGE_EXPIRED: {
+    code: "ERR_AUTH_028",
+    message: "Phiên đăng nhập 2FA đã hết hạn, vui lòng đăng nhập lại",
+    statusCode: 400,
+  },
+  AUTH_SESSION_NOT_FOUND: {
+    code: "ERR_AUTH_029",
+    message: "Không tìm thấy phiên đăng nhập của thiết bị này",
+    statusCode: 404,
+  },
+  AUTH_CANNOT_REVOKE_CURRENT_SESSION: {
+    code: "ERR_AUTH_030",
+    message: "Không thể đăng xuất từ xa chính thiết bị hiện tại, vui lòng dùng nút Đăng xuất",
+    statusCode: 400,
+  },
+  AUTH_CURRENT_SESSION_REQUIRED: {
+    code: "ERR_AUTH_031",
+    message: "Vui lòng đăng nhập lại trên thiết bị này để đồng bộ mã phiên bảo mật",
+    statusCode: 400,
   },
   CLIENT_NOT_FOUND: {
     code: "ERR_CLIENT_001",
