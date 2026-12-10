@@ -28,7 +28,8 @@ const path = require("path");
 const { pipeline } = require("stream/promises");
 const { execFile } = require("child_process");
 const ffmpegPath = require("ffmpeg-static");
-const { randomUUID } = require("crypto");
+const { randomUUID, createHash } = require("crypto");
+const redis = require("../config/redis.config");
 
 const BUCKET = appConfig.s3.bucketName;
 const REGION = appConfig.s3.region;
@@ -271,8 +272,34 @@ class S3Service {
    * @returns {Promise<string>}   - Presigned URL
    */
   async getPresignedUrl(key, expiresIn = 3600) {
+    const safeExpires = Math.max(60, Math.min(86400, Number(expiresIn) || 3600));
+    const cacheTtl = Math.max(
+      0,
+      Math.min(1800, safeExpires - Math.max(300, Math.floor(safeExpires * 0.25))),
+    );
+    const cacheKey =
+      cacheTtl >= 30
+        ? `picare:s3:presign:get:${safeExpires}:${createHash("sha256").update(String(key)).digest("hex").slice(0, 32)}`
+        : null;
+
+    if (cacheKey && redis.status === "ready") {
+      try {
+        const cached = await redis.get(cacheKey);
+        if (cached) return cached;
+      } catch {
+        // Fallback to direct S3 signing
+      }
+    }
+
     const command = new GetObjectCommand({ Bucket: BUCKET, Key: key });
-    return getSignedUrl(s3Client, command, { expiresIn });
+    const signedUrl = await getSignedUrl(s3Client, command, {
+      expiresIn: safeExpires,
+    });
+
+    if (cacheKey && signedUrl && redis.status === "ready") {
+      redis.set(cacheKey, signedUrl, "EX", cacheTtl).catch(() => {});
+    }
+    return signedUrl;
   }
 
   /**

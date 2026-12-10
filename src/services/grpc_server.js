@@ -50,6 +50,11 @@ function startGrpcServer(port = 50051) {
     ListUsers: grpcAuthHandler.listUsers,
     GetUser: grpcAuthHandler.getUser,
     GetUsersByIds: grpcAuthHandler.getUsersByIds,
+    ProvisionInternUser: grpcAuthHandler.provisionInternUser,
+    ActivateInternUser: grpcAuthHandler.activateInternUser,
+    DeactivateInternUser: grpcAuthHandler.deactivateInternUser,
+    ReactivateInternUser: grpcAuthHandler.reactivateInternUser,
+    IssueOnboardingSession: grpcAuthHandler.issueOnboardingSession,
   });
 
   // Đăng ký service License
@@ -75,6 +80,7 @@ function startGrpcServer(port = 50051) {
     SendOfficeInvitationMail: grpcMailHandler.sendOfficeInvitationMail,
     SendOrderReturnSigningMail: grpcMailHandler.sendOrderReturnSigningMail,
     SendInterviewInvitationMail: grpcMailHandler.sendInterviewInvitationMail,
+    SendInternInvitationMail: grpcMailHandler.sendInternInvitationMail,
   });
 
   server.addService(authProto.ChatService.service, {
@@ -84,6 +90,9 @@ function startGrpcServer(port = 50051) {
     UpdateEntityCardSnapshot: grpcChatHandler.updateEntityCardSnapshot,
     GetUserChatSummary: grpcChatHandler.getUserChatSummary,
     SyncConversationMembers: grpcChatHandler.syncConversationMembers,
+    SyncInternGroupMembers: grpcChatHandler.syncInternGroupMembers,
+    RecallMessage: grpcChatHandler.recallMessage,
+    DeleteMessageForMe: grpcChatHandler.deleteMessageForMe,
   });
 
   server.bindAsync(
