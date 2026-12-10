@@ -55,6 +55,13 @@ class ConflictException extends BaseException {
   }
 }
 
+class TooManyRequestsException extends BaseException {
+  constructor(errObject, details) {
+    super(errObject, details);
+    this.statusCode = 429;
+  }
+}
+
 class InternalServerException extends BaseException {
   constructor(errObject, details) {
     super(errObject, details);
@@ -69,5 +76,6 @@ module.exports = {
   NotFoundException,
   ForbiddenException,
   ConflictException,
+  TooManyRequestsException,
   InternalServerException,
 };
