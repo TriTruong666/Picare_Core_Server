@@ -1,0 +1,1963 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from app.services.export_builder import build_default_doc_meta, extract_markdown_tables
+from app.services.tools.enterprise_tools import CREATIVE_WRITING_CUES, EnterpriseToolExecution
+
+_MONTH_MENTION_RE = re.compile(
+    r"(?:tháng|thang|\bt)\s*(\d{1,2})(?:\s*[/.-]\s*(20\d{2}))?",
+    re.IGNORECASE,
+)
+
+_EXPORT_INTENT_CUES: tuple[str, ...] = (
+    "xuất file",
+    "xuat file",
+    "xuất excel",
+    "xuat excel",
+    "xuất báo cáo",
+    "xuat bao cao",
+    "xuất csv",
+    "xuat csv",
+    "tải về",
+    "tai ve",
+    "tải file",
+    "tai file",
+    "file báo cáo",
+    "file bao cao",
+    "file đính kèm",
+    "file dinh kem",
+    "export",
+    ".xlsx",
+    ".csv",
+)
+
+_AGGREGATE_VISUAL_CUES: tuple[str, ...] = (
+    "doanh thu",
+    "doanh số",
+    "doanh so",
+    "giá trị đơn bán",
+    "thực thu",
+    "tổng quan",
+    "tong quan",
+    "tình hình",
+    "tinh hinh",
+    "biểu đồ",
+    "bieu do",
+    "chart",
+    "kpi",
+    "chỉ số",
+    "chi so",
+    "đánh giá",
+    "danh gia",
+    "so sánh",
+    "so sanh",
+    "báo cáo",
+    "bao cao",
+    "tồn kho",
+    "ton kho",
+    "cận date",
+    "can date",
+    "cận hạn",
+    "can han",
+    "fefo",
+    "chuyển kho",
+    "chuyen kho",
+    "điều chuyển",
+    "dieu chuyen",
+    "cháy hàng",
+    "chay hang",
+    "xả tồn",
+    "xa ton",
+    "xả hàng",
+    "xa hang",
+    "chuỗi cung ứng",
+    "chuoi cung ung",
+    "reservation",
+    "giữ chỗ",
+    "giu cho",
+    "vận đơn",
+    "van don",
+    "nhãn hàng",
+    "thuong hieu",
+    "thương hiệu",
+    "ngân sách",
+    "ngan sach",
+    "chi phí",
+    "chi phi",
+    "nhân sự",
+    "nhan su",
+    "phòng ban",
+    "phong ban",
+    "bán chạy",
+    "ban chay",
+    "xu hướng",
+    "xu huong",
+    "tháng ",
+    "thang ",
+    *_EXPORT_INTENT_CUES,
+)
+
+_EXPENSE_STATUS_LABELS: dict[str, str] = {
+    "PENDING": "Chờ duyệt",
+    "APPROVED": "Đã duyệt",
+    "PAID": "Đã thanh toán",
+    "REJECTED": "Từ chối",
+    "DRAFT": "Bản nháp",
+    "CANCELLED": "Đã hủy",
+}
+
+_CHART_PALETTE = [
+    "#2563EB",  # Blue
+    "#10B981",  # Emerald
+    "#F59E0B",  # Amber
+    "#8B5CF6",  # Violet
+    "#EC4899",  # Pink
+    "#06B6D4",  # Cyan
+]
+
+
+@dataclass
+class AnalyticsVisualBundle:
+    kpi_grid: dict[str, Any] | None = None
+    charts: list[dict[str, Any]] = field(default_factory=list)
+    exports: list[dict[str, Any]] = field(default_factory=list)
+
+
+def wants_export_intent(message: str) -> bool:
+    lowered = " ".join(message.strip().lower().split())
+    return any(cue in lowered for cue in _EXPORT_INTENT_CUES)
+
+
+def _has_aggregate_visual_cue(message: str) -> bool:
+    lowered = " ".join(message.strip().lower().split())
+    return any(cue in lowered for cue in _AGGREGATE_VISUAL_CUES)
+
+
+def _num(value: Any) -> float:
+    if value is None:
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fmt_vn_number(value: float, decimals: int = 0) -> str:
+    if decimals <= 0:
+        return f"{round(value):,}".replace(",", ".")
+    raw = f"{value:,.{decimals}f}"
+    return raw.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _fmt_vnd_compact(amount: float) -> str:
+    abs_val = abs(amount)
+    sign = "-" if amount < 0 else ""
+    if abs_val >= 1_000_000_000:
+        return f"{sign}{_fmt_vn_number(abs_val / 1_000_000_000, 2)} tỷ ₫"
+    if abs_val >= 1_000_000:
+        return f"{sign}{_fmt_vn_number(abs_val / 1_000_000, 1)} tr ₫"
+    return f"{sign}{_fmt_vn_number(abs_val, 0)} ₫"
+
+
+def _fmt_month_label(ym: str) -> str:
+    parts = ym.split("-")
+    if len(parts) == 2:
+        return f"T{int(parts[1])}/{parts[0]}"
+    return ym
+
+
+def _fmt_month_short(ym: str) -> str:
+    parts = ym.split("-")
+    if len(parts) == 2:
+        return f"T{int(parts[1])}"
+    return ym
+
+
+def _calc_delta(
+    current: float,
+    previous: float | None,
+    *,
+    prev_label: str = "",
+    invert_tone: bool = False,
+) -> tuple[str | None, str, str]:
+    if previous is None:
+        return None, "flat", "neutral"
+    if previous == 0:
+        if current == 0:
+            return f"0% vs {prev_label}" if prev_label else "0%", "flat", "neutral"
+        direction = "up" if current > 0 else "down"
+        tone = ("negative" if invert_tone else "positive") if current > 0 else "negative"
+        return (f"Mới vs {prev_label}" if prev_label else "Mới"), direction, tone
+
+    pct = ((current - previous) / abs(previous)) * 100.0
+    sign = "+" if pct > 0 else ""
+    suffix = f" vs {prev_label}" if prev_label else ""
+    delta_text = f"{sign}{_fmt_vn_number(pct, 1)}%{suffix}"
+    if abs(pct) < 0.05:
+        return delta_text, "flat", "neutral"
+    direction = "up" if pct > 0 else "down"
+    if invert_tone:
+        tone = "negative" if pct > 0 else "positive"
+    else:
+        tone = "positive" if pct > 0 else "negative"
+    return delta_text, direction, tone
+
+
+def _pick_comparison_months(
+    message: str,
+    monthly_rows: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+    """
+    Pick `(current_row, previous_row, current_is_partial)` from `monthly_rows` (ordered DESC).
+    Honors explicit month mentions like 'tháng 10 với tháng 11' or 'T9 và T10'.
+    """
+    if not monthly_rows:
+        return None, None, False
+
+    by_month = {str(r.get("month", "")): r for r in monthly_rows if r.get("month")}
+    mentioned: list[str] = []
+    for m_str, y_str in _MONTH_MENTION_RE.findall(message):
+        m_num = int(m_str)
+        if not 1 <= m_num <= 12:
+            continue
+        if y_str:
+            key = f"{y_str}-{m_num:02d}"
+            if key in by_month and key not in mentioned:
+                mentioned.append(key)
+        else:
+            # Match newest year having that month
+            suffix = f"-{m_num:02d}"
+            for ym in by_month:
+                if ym.endswith(suffix) and ym not in mentioned:
+                    mentioned.append(ym)
+                    break
+
+    if len(mentioned) >= 2:
+        sorted_pair = sorted(mentioned[:2])
+        return by_month[sorted_pair[1]], by_month[sorted_pair[0]], False
+
+    if len(mentioned) == 1:
+        target = mentioned[0]
+        ordered_asc = sorted(by_month.keys())
+        idx = ordered_asc.index(target)
+        prev = by_month[ordered_asc[idx - 1]] if idx > 0 else None
+        return by_month[target], prev, False
+
+    # Default: if the newest month is the current in-progress calendar month and has
+    # far fewer orders than the previous full month, compare the latest full month vs prior!
+    now_ym = datetime.now(UTC).strftime("%Y-%m")
+    if (
+        len(monthly_rows) >= 3
+        and str(monthly_rows[0].get("month")) == now_ym
+        and datetime.now(UTC).day < 25
+    ):
+        return monthly_rows[1], monthly_rows[2], True
+
+    curr = monthly_rows[0]
+    prev = monthly_rows[1] if len(monthly_rows) >= 2 else None
+    return curr, prev, False
+
+
+def _estimate_export_kb(sheets: list[dict[str, Any]]) -> int:
+    total_cells = sum(
+        len(s.get("columns") or []) * (len(s.get("rows") or []) + 1)
+        for s in sheets
+    )
+    return max(6, int(round(4 + total_cells * 0.045)))
+
+
+def _make_export_card(
+    *,
+    export_id: str,
+    title: str,
+    description: str,
+    filename_base: str,
+    source_system: str,
+    sheets: list[dict[str, Any]],
+    formats: list[str] | None = None,
+    primary_format: str | None = None,
+    doc_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    usable_sheets = [s for s in sheets if s.get("columns") and s.get("rows")]
+    first_sheet = usable_sheets[0] if usable_sheets else {"columns": [], "rows": []}
+    row_count = sum(len(s.get("rows") or []) for s in usable_sheets)
+    date_tag = datetime.now(UTC).strftime("%Y%m%d")
+    resolved_formats = formats or (
+        ["xlsx", "pdf", "docx", "csv", "md"] if usable_sheets else ["docx", "pdf", "md"]
+    )
+    resolved_primary = primary_format or (resolved_formats[0] if resolved_formats else "docx")
+    resolved_meta = doc_meta or build_default_doc_meta(
+        document_type="business_report",
+        include_motto=True,
+        include_signature=False,
+    )
+    return {
+        "kind": "export_card",
+        "export_id": export_id,
+        "title": title,
+        "description": description,
+        "filename_base": f"{filename_base}_{date_tag}",
+        "source_system": source_system,
+        "primary_format": resolved_primary,
+        "formats": resolved_formats,
+        "row_count": row_count,
+        "sheet_count": len(usable_sheets),
+        "estimated_size_kb": _estimate_export_kb(usable_sheets),
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        "preview_columns": list(first_sheet.get("columns") or [])[:6],
+        "preview_rows": [
+            list(r)[:6] for r in (first_sheet.get("rows") or [])[:5]
+        ],
+        "sheets": usable_sheets,
+        "doc_meta": resolved_meta,
+    }
+
+
+def _build_sfa_visuals(
+    message: str,
+    sfa_data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]]]:
+    monthly: list[dict[str, Any]] = list(sfa_data.get("monthly_kpis") or [])
+    if not monthly:
+        return None, None, []
+
+    curr, prev, skipped_partial = _pick_comparison_months(message, monthly)
+    if curr is None:
+        return None, None, []
+
+    curr_ym = str(curr.get("month", ""))
+    prev_ym = str(prev.get("month", "")) if prev else ""
+    curr_label = _fmt_month_label(curr_ym)
+    prev_short = _fmt_month_short(prev_ym) if prev_ym else ""
+
+    net_curr = _num(curr.get("net_recognized_revenue_vnd"))
+    net_prev = _num(prev.get("net_recognized_revenue_vnd")) if prev else None
+    net_delta, net_dir, net_tone = _calc_delta(net_curr, net_prev, prev_label=prev_short)
+
+    gross_curr = _num(curr.get("gross_order_value_vnd"))
+    gross_prev = _num(prev.get("gross_order_value_vnd")) if prev else None
+    gross_delta, gross_dir, gross_tone = _calc_delta(gross_curr, gross_prev, prev_label=prev_short)
+
+    cash_curr = _num(curr.get("collected_cash_vnd"))
+    cash_prev = _num(prev.get("collected_cash_vnd")) if prev else None
+    cash_delta, cash_dir, cash_tone = _calc_delta(cash_curr, cash_prev, prev_label=prev_short)
+
+    orders_curr = int(_num(curr.get("recognized_orders")))
+    orders_prev = int(_num(prev.get("recognized_orders"))) if prev else None
+    ord_delta, ord_dir, ord_tone = _calc_delta(
+        float(orders_curr),
+        float(orders_prev) if orders_prev is not None else None,
+        prev_label=prev_short,
+    )
+
+    period_title = f"{curr_label} vs {prev_short}" if prev_short else curr_label
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": f"Chỉ số kinh doanh B2B (SFA) · {period_title}",
+        "subtitle": (
+            "Số liệu thực từ Picare SFA (so sánh kỳ chốt gần nhất; T12 đang lũy kế)"
+            if skipped_partial
+            else "Số liệu thực đối soát trực tiếp từ Picare SFA"
+        ),
+        "source_system": "SFA",
+        "metrics": [
+            {
+                "id": "sfa_net_revenue",
+                "label": "Doanh thu thuần ghi nhận",
+                "value_formatted": _fmt_vnd_compact(net_curr),
+                "value_raw": round(net_curr),
+                "delta_text": net_delta,
+                "delta_direction": net_dir,
+                "delta_tone": net_tone,
+                "caption": (
+                    f"{prev_short}: {_fmt_vnd_compact(net_prev)}"
+                    if net_prev is not None
+                    else f"{orders_curr} đơn ghi nhận"
+                ),
+            },
+            {
+                "id": "sfa_gross_order_value",
+                "label": "Giá trị đơn bán mới",
+                "value_formatted": _fmt_vnd_compact(gross_curr),
+                "value_raw": round(gross_curr),
+                "delta_text": gross_delta,
+                "delta_direction": gross_dir,
+                "delta_tone": gross_tone,
+                "caption": f"{int(_num(curr.get('active_created_orders')))} đơn lên mới",
+            },
+            {
+                "id": "sfa_collected_cash",
+                "label": "Tiền thực thu (Dòng tiền)",
+                "value_formatted": _fmt_vnd_compact(cash_curr),
+                "value_raw": round(cash_curr),
+                "delta_text": cash_delta,
+                "delta_direction": cash_dir,
+                "delta_tone": cash_tone,
+                "caption": (
+                    f"{prev_short}: {_fmt_vnd_compact(cash_prev)}"
+                    if cash_prev is not None
+                    else "Theo ngày thu tiền"
+                ),
+            },
+            {
+                "id": "sfa_recognized_orders",
+                "label": "Đơn ghi nhận doanh thu",
+                "value_formatted": f"{_fmt_vn_number(orders_curr)} đơn",
+                "value_raw": orders_curr,
+                "delta_text": ord_delta,
+                "delta_direction": ord_dir,
+                "delta_tone": ord_tone,
+                "caption": f"Hàng trả: {_fmt_vnd_compact(_num(curr.get('returned_amount_vnd')))}",
+            },
+        ],
+    }
+
+    # Chronological trend chart (last 6 months ASC)
+    chrono = list(reversed(monthly[:6]))
+    chart = {
+        "kind": "inline_chart",
+        "chart_id": "sfa_monthly_revenue_trend",
+        "title": "Biến động Doanh thu ghi nhận & Giá trị đơn bán B2B (SFA)",
+        "subtitle": f"Đơn vị: Tỷ VNĐ · {len(chrono)} tháng gần nhất",
+        "chart_type": "bar",
+        "switchable_types": ["bar", "line"],
+        "unit": "tỷ ₫",
+        "value_format": "vnd_billion",
+        "source_system": "SFA",
+        "labels": [_fmt_month_label(str(r.get("month", ""))) for r in chrono],
+        "datasets": [
+            {
+                "label": "DT thuần ghi nhận",
+                "data": [round(_num(r.get("net_recognized_revenue_vnd")) / 1e9, 2) for r in chrono],
+                "color": "#2563EB",
+            },
+            {
+                "label": "Giá trị đơn bán mới",
+                "data": [round(_num(r.get("gross_order_value_vnd")) / 1e9, 2) for r in chrono],
+                "color": "#10B981",
+            },
+            {
+                "label": "Tiền thực thu",
+                "data": [round(_num(r.get("collected_cash_vnd")) / 1e9, 2) for r in chrono],
+                "color": "#F59E0B",
+            },
+        ],
+        "footnote": (
+            f"{_fmt_month_label(str(monthly[0].get('month', '')))} là số liệu lũy kế đầu tháng."
+            if skipped_partial
+            else None
+        ),
+    }
+
+    # Export sheets
+    sheets: list[dict[str, Any]] = [
+        {
+            "name": "SFA_KPI_Thang",
+            "columns": [
+                "Tháng",
+                "Đơn ghi nhận",
+                "DT ghi nhận (VNĐ)",
+                "Hàng trả (VNĐ)",
+                "DT thuần ghi nhận (VNĐ)",
+                "Đơn tạo mới",
+                "Giá trị đơn bán (VNĐ)",
+                "Tiền thực thu (VNĐ)",
+            ],
+            "rows": [
+                [
+                    str(r.get("month", "")),
+                    int(_num(r.get("recognized_orders"))),
+                    round(_num(r.get("recognized_revenue_vnd"))),
+                    round(_num(r.get("returned_amount_vnd"))),
+                    round(_num(r.get("net_recognized_revenue_vnd"))),
+                    int(_num(r.get("active_created_orders"))),
+                    round(_num(r.get("gross_order_value_vnd"))),
+                    round(_num(r.get("collected_cash_vnd"))),
+                ]
+                for r in monthly
+            ],
+        }
+    ]
+    booking_lag = list(sfa_data.get("booking_lag_breakdown") or [])
+    if booking_lag:
+        sheets.append(
+            {
+                "name": "Do_Tre_Ghi_Nhan",
+                "columns": [
+                    "Tháng ghi nhận",
+                    "Tháng tạo đơn",
+                    "Số đơn ghi nhận",
+                    "Doanh thu ghi nhận (VNĐ)",
+                ],
+                "rows": [
+                    [
+                        str(r.get("booking_month", "")),
+                        str(r.get("order_created_month", "")),
+                        int(_num(r.get("recognized_orders"))),
+                        round(_num(r.get("recognized_revenue_vnd"))),
+                    ]
+                    for r in booking_lag
+                ],
+            }
+        )
+    top_products = list(sfa_data.get("top_b2b_products") or [])
+    if top_products:
+        sheets.append(
+            {
+                "name": "Top_San_Pham_B2B",
+                "columns": ["Mã SKU", "Tên sản phẩm", "Số lượng", "Giá trị thuần (VNĐ)"],
+                "rows": [
+                    [
+                        str(r.get("sku_code", "")),
+                        str(r.get("product_name", "")),
+                        int(_num(r.get("total_qty"))),
+                        round(_num(r.get("order_net_value_vnd"))),
+                    ]
+                    for r in top_products
+                ],
+            }
+        )
+
+    return kpi_grid, chart, sheets
+
+
+def _build_oms_visuals(
+    oms_data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    overview: list[dict[str, Any]] = list(oms_data.get("company_overview") or [])
+    shops: list[dict[str, Any]] = list(oms_data.get("shops_finance") or [])
+    monthly: list[dict[str, Any]] = list(oms_data.get("recent_monthly_by_platform") or [])
+    if not overview and not monthly:
+        return None, [], []
+
+    total_rev = sum(_num(r.get("total_revenue")) for r in overview)
+    total_recv = sum(_num(r.get("total_seller_receive_amount")) for r in overview)
+    total_fee = sum(_num(r.get("total_platform_fee")) for r in overview)
+    total_orders = sum(int(_num(r.get("total_orders"))) for r in overview)
+    total_returns = sum(int(_num(r.get("total_return_orders"))) for r in overview)
+    fee_rate = (total_fee / total_rev * 100.0) if total_rev > 0 else 0.0
+    return_rate = (total_returns / total_orders * 100.0) if total_orders > 0 else 0.0
+    aov = (total_rev / total_orders) if total_orders > 0 else 0.0
+
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": "Tổng quan Kinh doanh TMĐT (OMS)",
+        "subtitle": f"Tổng hợp {len(overview)} pháp nhân · {len(shops)} gian hàng Shopee / TikTok",
+        "source_system": "OMS",
+        "metrics": [
+            {
+                "id": "oms_total_revenue",
+                "label": "Tổng doanh thu sàn",
+                "value_formatted": _fmt_vnd_compact(total_rev),
+                "value_raw": round(total_rev),
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": f"AOV bình quân: {_fmt_vn_number(aov)} ₫",
+            },
+            {
+                "id": "oms_seller_receive",
+                "label": "Tiền thực nhận về",
+                "value_formatted": _fmt_vnd_compact(total_recv),
+                "value_raw": round(total_recv),
+                "delta_text": (
+                    f"{_fmt_vn_number((total_recv / total_rev) * 100.0, 1)}% DT sàn"
+                    if total_rev > 0
+                    else None
+                ),
+                "delta_direction": "flat",
+                "delta_tone": "positive",
+                "caption": f"Phí sàn: {_fmt_vnd_compact(total_fee)}",
+            },
+            {
+                "id": "oms_total_orders",
+                "label": "Tổng đơn hàng TMĐT",
+                "value_formatted": f"{_fmt_vn_number(total_orders)} đơn",
+                "value_raw": total_orders,
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": (
+                    f"Hoàn hàng: {_fmt_vn_number(total_returns)} đơn "
+                    f"({_fmt_vn_number(return_rate, 2)}%)"
+                ),
+            },
+            {
+                "id": "oms_platform_fee_rate",
+                "label": "Tỷ lệ phí sàn bình quân",
+                "value_formatted": f"{_fmt_vn_number(fee_rate, 2)}%",
+                "value_raw": round(fee_rate, 2),
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "warning" if fee_rate > 18 else "neutral",
+                "caption": f"Tổng phí: {_fmt_vnd_compact(total_fee)}",
+            },
+        ],
+    }
+
+    charts: list[dict[str, Any]] = []
+    if monthly:
+        months_asc = sorted({str(r.get("month", "")) for r in monthly if r.get("month")})[-6:]
+        platforms = sorted(
+            {str(r.get("platform", "")).lower() for r in monthly if r.get("platform")}
+        )
+        lookup: dict[tuple[str, str], float] = {}
+        for row in monthly:
+            ym = str(row.get("month", ""))
+            plat = str(row.get("platform", "")).lower()
+            lookup[(ym, plat)] = lookup.get((ym, plat), 0.0) + _num(row.get("gross_vnd"))
+
+        plat_labels = {"shopee": "Shopee", "tiktok": "TikTok Shop", "haravan": "Haravan"}
+        plat_colors = {"shopee": "#EA580C", "tiktok": "#2563EB", "haravan": "#10B981"}
+        datasets = []
+        for idx, plat in enumerate(platforms[:3]):
+            datasets.append(
+                {
+                    "label": plat_labels.get(plat, plat.title()),
+                    "data": [round(lookup.get((ym, plat), 0.0) / 1e6, 1) for ym in months_asc],
+                    "color": plat_colors.get(plat, _CHART_PALETTE[idx % len(_CHART_PALETTE)]),
+                }
+            )
+        if months_asc and datasets:
+            charts.append(
+                {
+                    "kind": "inline_chart",
+                    "chart_id": "oms_monthly_by_platform",
+                    "title": "Doanh thu TMĐT theo Sàn & Tháng (OMS)",
+                    "subtitle": f"Đơn vị: Triệu VNĐ · {len(months_asc)} tháng gần nhất",
+                    "chart_type": "bar",
+                    "switchable_types": ["bar", "line"],
+                    "unit": "tr ₫",
+                    "value_format": "vnd_million",
+                    "source_system": "OMS",
+                    "labels": [_fmt_month_label(ym) for ym in months_asc],
+                    "datasets": datasets,
+                    "footnote": None,
+                }
+            )
+
+    if len(shops) >= 2:
+        top_shops = shops[:7]
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "oms_top_shops",
+                "title": "Top Gian hàng theo Doanh thu (OMS)",
+                "subtitle": "Đơn vị: Triệu VNĐ · Lũy kế toàn kỳ",
+                "chart_type": "horizontal_bar",
+                "switchable_types": [],
+                "unit": "tr ₫",
+                "value_format": "vnd_million",
+                "source_system": "OMS",
+                "labels": [str(s.get("shop_name") or "Shop")[:26] for s in top_shops],
+                "datasets": [
+                    {
+                        "label": "Doanh thu sàn",
+                        "data": [round(_num(s.get("total_revenue")) / 1e6, 1) for s in top_shops],
+                        "color": "#2563EB",
+                    },
+                    {
+                        "label": "Thực nhận",
+                        "data": [
+                            round(_num(s.get("total_seller_receive_amount")) / 1e6, 1)
+                            for s in top_shops
+                        ],
+                        "color": "#10B981",
+                    },
+                ],
+                "footnote": None,
+            }
+        )
+
+    sheets: list[dict[str, Any]] = []
+    if overview:
+        sheets.append(
+            {
+                "name": "OMS_Tong_Quan",
+                "columns": [
+                    "Pháp nhân",
+                    "Tổng đơn",
+                    "Đơn hoàn",
+                    "Tỷ lệ hoàn (%)",
+                    "Doanh thu sàn (VNĐ)",
+                    "Thực nhận (VNĐ)",
+                    "Phí sàn (VNĐ)",
+                    "Tỷ lệ phí (%)",
+                ],
+                "rows": [
+                    [
+                        str(r.get("company_name", "")),
+                        int(_num(r.get("total_orders"))),
+                        int(_num(r.get("total_return_orders"))),
+                        round(_num(r.get("return_rate")), 2),
+                        round(_num(r.get("total_revenue"))),
+                        round(_num(r.get("total_seller_receive_amount"))),
+                        round(_num(r.get("total_platform_fee"))),
+                        round(_num(r.get("platform_fee_rate")), 2),
+                    ]
+                    for r in overview
+                ],
+            }
+        )
+    if shops:
+        sheets.append(
+            {
+                "name": "OMS_Gian_Hang",
+                "columns": [
+                    "Gian hàng",
+                    "Sàn",
+                    "Số đơn",
+                    "Doanh thu (VNĐ)",
+                    "Thực nhận (VNĐ)",
+                    "Phí sàn (VNĐ)",
+                    "AOV (VNĐ)",
+                ],
+                "rows": [
+                    [
+                        str(r.get("shop_name", "")),
+                        str(r.get("platform", "")),
+                        int(_num(r.get("total_orders"))),
+                        round(_num(r.get("total_revenue"))),
+                        round(_num(r.get("total_seller_receive_amount"))),
+                        round(_num(r.get("total_platform_fee"))),
+                        round(_num(r.get("avg_order_value"))),
+                    ]
+                    for r in shops
+                ],
+            }
+        )
+    if monthly:
+        sheets.append(
+            {
+                "name": "OMS_Thang_San",
+                "columns": ["Tháng", "Sàn", "Số đơn", "Giá trị đơn (VNĐ)"],
+                "rows": [
+                    [
+                        str(r.get("month", "")),
+                        str(r.get("platform", "")),
+                        int(_num(r.get("order_count"))),
+                        round(_num(r.get("gross_vnd"))),
+                    ]
+                    for r in monthly
+                ],
+            }
+        )
+
+    return kpi_grid, charts, sheets
+
+
+def _build_wms_supply_chain_visuals(
+    message: str,
+    wms_data: dict[str, Any] | None,
+    supply_data: dict[str, Any] | None,
+    catalog_data: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Synthesize Supply-Chain KPI Grid, compact WMS/FEFO/Replenishment Charts & Export Sheets."""
+    lowered = " ".join(message.strip().lower().split())
+    comp_inv = list((wms_data or {}).get("company_inventory_summary") or [])
+    sellable_wh = list((wms_data or {}).get("sellable_warehouses") or [])
+    non_sellable_wh = list((wms_data or {}).get("non_sellable_warehouses") or [])
+    fefo_tiers = list((wms_data or {}).get("fefo_4_tier_summary") or [])
+    expiring = list((wms_data or {}).get("expiring_within_180d") or [])
+    res_health = (wms_data or {}).get("reservation_and_ebiz_health") or {}
+    drifted_samples = list(res_health.get("drifted_lot_samples") or [])
+
+    replenishment = list((supply_data or {}).get("replenishment_alerts") or [])
+    fefo_targets = list((supply_data or {}).get("fefo_clearance_targets") or [])
+    supply_counts = (supply_data or {}).get("counts") or {}
+
+    if not comp_inv and not sellable_wh and not replenishment and not fefo_tiers:
+        return _build_stock_visuals(catalog_data, wms_data)
+
+    total_sellable_avail = sum(_num(c.get("sellable_available_qty")) for c in comp_inv)
+    total_online_avail = sum(_num(c.get("kho_online_available_qty")) for c in comp_inv)
+    total_non_sellable = sum(_num(c.get("non_sellable_qty")) for c in comp_inv)
+
+    fefo_map = {str(t.get("tier") or ""): t for t in fefo_tiers}
+    expired_lots = int(_num((fefo_map.get("EXPIRED") or {}).get("lot_count")))
+    exp_90_lots = int(_num((fefo_map.get("URGENT_90D") or {}).get("lot_count")))
+    exp_180_lots = int(_num((fefo_map.get("WARNING_180D") or {}).get("lot_count")))
+    exp_180_units = _num((fefo_map.get("URGENT_90D") or {}).get("total_qty")) + _num(
+        (fefo_map.get("WARNING_180D") or {}).get("total_qty")
+    )
+
+    repl_cnt = int(_num(supply_counts.get("replenishment_alerts_count")))
+    conflict_cnt = int(_num(supply_counts.get("channel_conflicts_count")))
+    drifted_lots = int(_num(res_health.get("drifted_lots_count")))
+    stale_units = _num(res_health.get("stale_gt_7d_units"))
+
+    metrics: list[dict[str, Any]] = [
+        {
+            "id": "wms_sellable_available",
+            "label": "Tồn khả dụng bán được",
+            "value_formatted": f"{_fmt_vn_number(total_sellable_avail)} đv",
+            "value_raw": round(total_sellable_avail),
+            "delta_text": f"Online: {_fmt_vn_number(total_online_avail)} đv",
+            "delta_direction": "flat",
+            "delta_tone": "neutral",
+            "caption": f"Tách riêng {_fmt_vn_number(total_non_sellable)} đv đổi trả/hủy/sample",
+        },
+        {
+            "id": "wms_fefo_180d",
+            "label": "Cận hạn ≤ 180 ngày (FEFO)",
+            "value_formatted": f"{_fmt_vn_number(exp_180_units)} đv",
+            "value_raw": round(exp_180_units),
+            "delta_text": f"{exp_90_lots + exp_180_lots} lô" + (f" · {expired_lots} hết hạn" if expired_lots else ""),
+            "delta_direction": "flat",
+            "delta_tone": "warning" if (exp_90_lots + exp_180_lots) > 0 else "positive",
+            "caption": f"Khẩn ≤90N: {exp_90_lots} lô · 91–180N: {exp_180_lots} lô",
+        },
+    ]
+
+    if supply_data:
+        metrics.append(
+            {
+                "id": "supply_replenishment_alerts",
+                "label": "Cần bổ sung KHO ONLINE",
+                "value_formatted": f"{repl_cnt} SKU",
+                "value_raw": repl_cnt,
+                "delta_text": "DOS < 10 ngày" if repl_cnt > 0 else "Ổn định",
+                "delta_direction": "down" if repl_cnt > 0 else "flat",
+                "delta_tone": "warning" if repl_cnt > 0 else "positive",
+                "caption": "Kho tổng sẵn hàng điều chuyển" if repl_cnt > 0 else "Tồn KHO ONLINE đáp ứng tốt",
+            }
+        )
+    else:
+        active_res = _num(res_health.get("active_reserved_units"))
+        metrics.append(
+            {
+                "id": "wms_active_reserved",
+                "label": "Đang giữ chỗ (Reserved)",
+                "value_formatted": f"{_fmt_vn_number(active_res)} đv",
+                "value_raw": round(active_res),
+                "delta_text": f"{int(_num(res_health.get('active_reserved_orders')))} đơn",
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": "Đã trừ khỏi tồn khả dụng",
+            }
+        )
+
+    if drifted_lots > 0 or stale_units > 0:
+        metrics.append(
+            {
+                "id": "wms_reservation_drift",
+                "label": "Giữ chỗ treo / Lệch số",
+                "value_formatted": f"{drifted_lots} lô lệch",
+                "value_raw": drifted_lots,
+                "delta_text": f"{_fmt_vn_number(stale_units)} đv treo >7N" if stale_units > 0 else None,
+                "delta_direction": "flat",
+                "delta_tone": "warning",
+                "caption": f"Xung đột B2B/Ecom: {conflict_cnt} SKU" if supply_data else "Cần đối soát reservation WMS",
+            }
+        )
+    else:
+        metrics.append(
+            {
+                "id": "supply_channel_conflicts",
+                "label": "Xung đột nguồn B2B/Ecom",
+                "value_formatted": f"{conflict_cnt} SKU",
+                "value_raw": conflict_cnt,
+                "delta_text": "Khớp SKU " + f"{_num(((supply_data or {}).get('sku_match_coverage') or {}).get('matched_pct'))}%"
+                if supply_data
+                else None,
+                "delta_direction": "flat",
+                "delta_tone": "warning" if conflict_cnt > 0 else "positive",
+                "caption": "Cần phân bổ tồn ưu tiên" if conflict_cnt > 0 else "Không có xung đột kênh",
+            }
+        )
+
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": "Chuỗi cung ứng & Tồn kho Đa kênh (WMS × OMS × SFA)",
+        "subtitle": "Tồn khả dụng bán được theo pháp nhân PIC / TH / DMC",
+        "source_system": "WMS",
+        "metrics": metrics[:4],
+    }
+
+    charts: list[dict[str, Any]] = []
+    asks_fefo = any(w in lowered for w in ("cận date", "can date", "cận hạn", "can han", "fefo", "hết hạn", "xả tồn", "xả hàng"))
+    asks_repl = any(w in lowered for w in ("cháy hàng", "chay hang", "bổ sung", "bo sung", "chuyển kho", "chuyen kho", "điều chuyển", "kho online", "dos"))
+
+    # Chart 1: Top Warehouses by Available Stock (clearly prefixed with company_id PIC/TH/DMC)
+    combined_wh = sellable_wh[:6] + non_sellable_wh[:1]
+    if combined_wh:
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "wms_warehouse_distribution",
+                "title": "Phân bổ Tồn kho theo Kho & Pháp nhân (WMS)",
+                "subtitle": "Đơn vị: Sản phẩm khả dụng (tách rõ PIC / TH / DMC)",
+                "chart_type": "horizontal_bar",
+                "switchable_types": [],
+                "unit": "đv",
+                "value_format": "count",
+                "source_system": "WMS",
+                "labels": [
+                    f"[{w.get('company_id', '')}] {str(w.get('warehouse_code', ''))[:20]}"
+                    for w in combined_wh
+                ],
+                "datasets": [
+                    {
+                        "label": "Tồn khả dụng",
+                        "data": [
+                            round(_num(w.get("available_qty") if w.get("is_sellable") else w.get("on_hand_qty")))
+                            for w in combined_wh
+                        ],
+                        "color": "#0D9488",
+                    }
+                ],
+                "footnote": "Kho đổi trả / tiêu hủy / sample không tính vào tồn bán được.",
+            }
+        )
+
+    # Chart 2: Context-adaptive — Replenishment comparison OR 4-tier FEFO funnel
+    if (asks_repl or (replenishment and not asks_fefo)) and replenishment:
+        top_repl = replenishment[:6]
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "supply_online_replenishment",
+                "title": "Top SKU Cần chuyển từ Kho Tổng → KHO ONLINE",
+                "subtitle": "So sánh Tồn Online hiện tại vs Đề xuất bổ sung (21 ngày bán)",
+                "chart_type": "bar",
+                "switchable_types": ["horizontal_bar"],
+                "unit": "đv",
+                "value_format": "count",
+                "source_system": "MULTI",
+                "labels": [f"{r.get('sku_code', '')} ({r.get('company_id', '')})" for r in top_repl],
+                "datasets": [
+                    {
+                        "label": "Tồn KHO ONLINE",
+                        "data": [round(_num(r.get("kho_online_available"))) for r in top_repl],
+                        "color": "#F59E0B",
+                    },
+                    {
+                        "label": "Đề xuất chuyển",
+                        "data": [round(_num(r.get("suggested_transfer_qty"))) for r in top_repl],
+                        "color": "#2563EB",
+                    },
+                ],
+                "footnote": "Tính từ tốc độ bán OMS 30 ngày gần nhất (đã giải nén combo/pack).",
+            }
+        )
+    elif fefo_tiers:
+        short_labels = {
+            "EXPIRED": "Đã hết hạn",
+            "URGENT_90D": "≤ 90 ngày",
+            "WARNING_180D": "91–180 ngày",
+            "WATCH_365D": "181–365 ngày",
+        }
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "wms_fefo_4_tier",
+                "title": "Sức khỏe Hạn dùng FEFO (4 tầng · Kho bán được)",
+                "subtitle": "Đơn vị: Số lượng sản phẩm theo mốc hạn sử dụng",
+                "chart_type": "bar",
+                "switchable_types": [],
+                "unit": "đv",
+                "value_format": "count",
+                "source_system": "WMS",
+                "labels": [short_labels.get(str(t.get("tier")), str(t.get("tier"))) for t in fefo_tiers],
+                "datasets": [
+                    {
+                        "label": "Số lượng tồn",
+                        "data": [round(_num(t.get("total_qty"))) for t in fefo_tiers],
+                        "color": "#F59E0B",
+                    }
+                ],
+                "footnote": "Chỉ tính trên các kho bán được, không gồm kho đổi trả/tiêu hủy.",
+            }
+        )
+
+    sheets: list[dict[str, Any]] = []
+    if sellable_wh or non_sellable_wh:
+        all_wh = sellable_wh + non_sellable_wh
+        sheets.append(
+            {
+                "name": "Ton_Kho_Theo_Kho_WMS",
+                "columns": [
+                    "Pháp nhân",
+                    "Mã kho",
+                    "Nhóm kho",
+                    "Bán được",
+                    "Số SKU",
+                    "Tồn thực tế",
+                    "Giữ chỗ",
+                    "Tồn khả dụng",
+                ],
+                "rows": [
+                    [
+                        str(w.get("company_id", "")),
+                        str(w.get("warehouse_code", "")),
+                        str(w.get("warehouse_role", "")),
+                        "Có" if w.get("is_sellable") else "Không",
+                        int(_num(w.get("sku_count"))),
+                        round(_num(w.get("on_hand_qty")), 1),
+                        round(_num(w.get("reserved_qty")), 1),
+                        round(_num(w.get("available_qty")), 1),
+                    ]
+                    for w in all_wh
+                ],
+            }
+        )
+    if replenishment:
+        sheets.append(
+            {
+                "name": "Canh_Bao_Bo_Sung_Online",
+                "columns": [
+                    "Pháp nhân",
+                    "SKU",
+                    "Tên sản phẩm",
+                    "Bán OMS 30N",
+                    "Tồn Online",
+                    "DOS Online (ngày)",
+                    "Tồn Kho Tổng",
+                    "Đề xuất chuyển",
+                ],
+                "rows": [
+                    [
+                        str(r.get("company_id", "")),
+                        str(r.get("sku_code", "")),
+                        str(r.get("product_name", "")),
+                        round(_num(r.get("oms_units_30d")), 1),
+                        round(_num(r.get("kho_online_available")), 1),
+                        round(_num(r.get("online_dos_days")), 1),
+                        round(_num(r.get("kho_tong_available")), 1),
+                        int(_num(r.get("suggested_transfer_qty"))),
+                    ]
+                    for r in replenishment
+                ],
+            }
+        )
+    if fefo_targets or expiring:
+        source_fefo = fefo_targets if fefo_targets else expiring
+        if fefo_targets:
+            sheets.append(
+                {
+                    "name": "Ke_Hoach_Xa_FEFO_180N",
+                    "columns": [
+                        "Pháp nhân",
+                        "SKU",
+                        "Tên sản phẩm",
+                        "Hạn sớm nhất",
+                        "Tồn ≤180N",
+                        "Bán OMS 30N",
+                        "Bán SFA 30N",
+                        "Dự báo dư rủi ro",
+                        "Kênh xả đề xuất",
+                    ],
+                    "rows": [
+                        [
+                            str(f.get("company_id", "")),
+                            str(f.get("sku_code", "")),
+                            str(f.get("product_name", "")),
+                            str(f.get("earliest_expiry", "")),
+                            round(_num(f.get("expiring_180d_qty")), 1),
+                            round(_num(f.get("oms_units_30d")), 1),
+                            round(_num(f.get("sfa_units_30d")), 1),
+                            round(_num(f.get("projected_at_risk_qty")), 1),
+                            str(f.get("recommended_channel", "")),
+                        ]
+                        for f in source_fefo
+                    ],
+                }
+            )
+        else:
+            sheets.append(
+                {
+                    "name": "Lo_Can_Han_FEFO_180N",
+                    "columns": ["Pháp nhân", "SKU", "Tên sản phẩm", "Kho", "Số lô", "Hạn dùng", "Tồn kho"],
+                    "rows": [
+                        [
+                            str(e.get("company_id", "")),
+                            str(e.get("sku_code", "")),
+                            str(e.get("product_name", "")),
+                            str(e.get("warehouse_code", "")),
+                            str(e.get("lot_no", "")),
+                            str(e.get("expired_date", "")),
+                            round(_num(e.get("qty")), 1),
+                        ]
+                        for e in source_fefo
+                    ],
+                }
+            )
+    if drifted_samples:
+        sheets.append(
+            {
+                "name": "Lo_Lech_Reservation_WMS",
+                "columns": ["Pháp nhân", "Kho", "SKU", "Số lô", "Tồn", "stock.reserved_qty", "SUM(RESERVED)", "Đơn liên quan"],
+                "rows": [
+                    [
+                        str(d.get("company_id", "")),
+                        str(d.get("warehouse_code", "")),
+                        str(d.get("sku_code", "")),
+                        str(d.get("lot_no", "")),
+                        round(_num(d.get("qty")), 1),
+                        round(_num(d.get("stock_reserved_qty")), 1),
+                        round(_num(d.get("active_res_qty")), 1),
+                        str(d.get("refs", "")),
+                    ]
+                    for d in drifted_samples
+                ],
+            }
+        )
+
+    return kpi_grid, charts[:2], sheets[:4]
+
+
+def _build_stock_visuals(
+    catalog_data: dict[str, Any] | None,
+    wms_data: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    summary = (catalog_data or {}).get("catalog_summary") or {}
+    brands = list((catalog_data or {}).get("top_brands_by_stock") or [])
+    top_skus = list((catalog_data or {}).get("top_selling_ecom_skus") or [])
+    expiring = list((wms_data or {}).get("expiring_within_180d") or [])
+    low_stock = list((wms_data or {}).get("low_stock_skus_le_10") or [])
+
+    if not summary and not brands:
+        return None, [], []
+
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": "Tổng quan Tồn kho & Danh mục Sản phẩm",
+        "subtitle": "Dữ liệu tồn kho đồng bộ OMS / MISA",
+        "source_system": "WMS" if wms_data else "OMS",
+        "metrics": [
+            {
+                "id": "stock_total_units",
+                "label": "Tổng đơn vị tồn kho",
+                "value_formatted": f"{_fmt_vn_number(_num(summary.get('total_stock_units')))} đv",
+                "value_raw": round(_num(summary.get("total_stock_units"))),
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": f"{int(_num(summary.get('stocked_skus')))} SKU đang có tồn",
+            },
+            {
+                "id": "catalog_misa_products",
+                "label": "Danh mục sản phẩm MISA",
+                "value_formatted": f"{_fmt_vn_number(_num(summary.get('total_misa_products')))} SP",
+                "value_raw": int(_num(summary.get("total_misa_products"))),
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": f"{int(_num(summary.get('total_combos')))} mã combo",
+            },
+            {
+                "id": "stock_top_brand",
+                "label": "Nhóm tồn kho lớn nhất",
+                "value_formatted": (
+                    f"{_fmt_vn_number(_num(brands[0].get('total_stock_qty')))} đv"
+                    if brands
+                    else "0 đv"
+                ),
+                "value_raw": round(_num(brands[0].get("total_stock_qty"))) if brands else 0,
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": str(brands[0].get("brand_category", ""))[:32] if brands else "",
+            },
+            {
+                "id": "stock_expiring_warning",
+                "label": "Lô cận hạn ≤ 180 ngày",
+                "value_formatted": f"{len(expiring)} lô",
+                "value_raw": len(expiring),
+                "delta_text": f"{len(low_stock)} SKU tồn thấp ≤10" if low_stock else None,
+                "delta_direction": "flat",
+                "delta_tone": "warning" if expiring else "positive",
+                "caption": "Cần theo dõi FEFO đẩy bán" if expiring else "Không có lô cận hạn",
+            },
+        ],
+    }
+
+    charts: list[dict[str, Any]] = []
+    if brands:
+        top8 = brands[:8]
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "stock_top_brands",
+                "title": "Top 8 Nhóm nhãn hàng theo Tồn kho",
+                "subtitle": "Đơn vị: Số lượng sản phẩm tồn",
+                "chart_type": "horizontal_bar",
+                "switchable_types": [],
+                "unit": "đv",
+                "value_format": "count",
+                "source_system": "OMS",
+                "labels": [str(b.get("brand_category") or "Khác")[:24] for b in top8],
+                "datasets": [
+                    {
+                        "label": "Số lượng tồn",
+                        "data": [round(_num(b.get("total_stock_qty"))) for b in top8],
+                        "color": "#2563EB",
+                    }
+                ],
+                "footnote": None,
+            }
+        )
+    if top_skus:
+        top8_sku = top_skus[:8]
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "ecom_top_selling_skus",
+                "title": "Top 8 SKU Bán chạy nhất trên Sàn (OMS)",
+                "subtitle": "Đơn vị: Triệu VNĐ · Doanh số gộp",
+                "chart_type": "horizontal_bar",
+                "switchable_types": [],
+                "unit": "tr ₫",
+                "value_format": "vnd_million",
+                "source_system": "OMS",
+                "labels": [str(s.get("product_name") or s.get("sku") or "")[:26] for s in top8_sku],
+                "datasets": [
+                    {
+                        "label": "Doanh số gộp",
+                        "data": [round(_num(s.get("gross_sales_vnd")) / 1e6, 1) for s in top8_sku],
+                        "color": "#10B981",
+                    }
+                ],
+                "footnote": None,
+            }
+        )
+
+    sheets: list[dict[str, Any]] = []
+    if brands:
+        sheets.append(
+            {
+                "name": "Ton_Kho_Thuong_Hieu",
+                "columns": ["Nhóm thương hiệu", "Số SKU", "Tổng tồn kho"],
+                "rows": [
+                    [
+                        str(b.get("brand_category", "")),
+                        int(_num(b.get("sku_count"))),
+                        round(_num(b.get("total_stock_qty")), 1),
+                    ]
+                    for b in brands
+                ],
+            }
+        )
+    if top_skus:
+        sheets.append(
+            {
+                "name": "Top_SKU_Ban_Chay",
+                "columns": ["SKU", "Tên sản phẩm", "Số lượng bán", "Doanh số gộp (VNĐ)"],
+                "rows": [
+                    [
+                        str(s.get("sku", "")),
+                        str(s.get("product_name", "")),
+                        int(_num(s.get("units_sold"))),
+                        round(_num(s.get("gross_sales_vnd"))),
+                    ]
+                    for s in top_skus
+                ],
+            }
+        )
+    if expiring:
+        sheets.append(
+            {
+                "name": "Lo_Can_Han_180N",
+                "columns": ["Mã SP", "Tên sản phẩm", "Số lô", "Hạn dùng", "Tồn kho"],
+                "rows": [
+                    [
+                        str(e.get("product_code") or e.get("sku_code") or ""),
+                        str(e.get("product_name", "")),
+                        str(e.get("lot_no", "")),
+                        str(e.get("expired_date", "")),
+                        round(_num(e.get("qty")), 1),
+                    ]
+                    for e in expiring
+                ],
+            }
+        )
+
+    return kpi_grid, charts, sheets
+
+
+def _build_office_finance_visuals(
+    office_data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    budgets = list(office_data.get("budget_plans") or [])
+    expenses = list(office_data.get("expense_requests_by_status") or [])
+    if not budgets and not expenses:
+        return None, [], []
+
+    approved_budgets = [b for b in budgets if str(b.get("status", "")).upper() == "APPROVED"]
+    total_cap = sum(_num(b.get("approved_cap_vnd")) for b in approved_budgets)
+    total_actual = sum(_num(b.get("actual_vnd")) for b in approved_budgets)
+    total_committed = sum(_num(b.get("committed_vnd")) for b in approved_budgets)
+    used_pct = ((total_actual + total_committed) / total_cap * 100.0) if total_cap > 0 else 0.0
+
+    exp_map = {str(e.get("status", "")).upper(): e for e in expenses}
+    pending = exp_map.get("PENDING") or {}
+    paid = exp_map.get("PAID") or {}
+
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": "Ngân sách & Đề xuất Chi phí (Office Finance)",
+        "subtitle": f"{len(approved_budgets)} kế hoạch ngân sách đã duyệt · Dữ liệu thật Office",
+        "source_system": "OFFICE",
+        "metrics": [
+            {
+                "id": "office_budget_cap",
+                "label": "Hạn mức ngân sách duyệt",
+                "value_formatted": _fmt_vnd_compact(total_cap),
+                "value_raw": round(total_cap),
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": f"{len(approved_budgets)} kế hoạch hiệu lực",
+            },
+            {
+                "id": "office_budget_used",
+                "label": "Thực chi + Cam kết",
+                "value_formatted": _fmt_vnd_compact(total_actual + total_committed),
+                "value_raw": round(total_actual + total_committed),
+                "delta_text": f"{_fmt_vn_number(used_pct, 1)}% hạn mức",
+                "delta_direction": "flat",
+                "delta_tone": "warning" if used_pct > 80 else "positive",
+                "caption": f"Thực chi: {_fmt_vnd_compact(total_actual)}",
+            },
+            {
+                "id": "office_pending_expenses",
+                "label": "Đề xuất chi chờ duyệt",
+                "value_formatted": _fmt_vnd_compact(_num(pending.get("total_amount_vnd"))),
+                "value_raw": round(_num(pending.get("total_amount_vnd"))),
+                "delta_text": f"{int(_num(pending.get('request_count')))} phiếu",
+                "delta_direction": "flat",
+                "delta_tone": "warning" if _num(pending.get("request_count")) > 0 else "neutral",
+                "caption": "Đang trong luồng phê duyệt",
+            },
+            {
+                "id": "office_paid_expenses",
+                "label": "Đề xuất đã thanh toán",
+                "value_formatted": _fmt_vnd_compact(_num(paid.get("total_amount_vnd"))),
+                "value_raw": round(_num(paid.get("total_amount_vnd"))),
+                "delta_text": f"{int(_num(paid.get('request_count')))} phiếu",
+                "delta_direction": "flat",
+                "delta_tone": "positive",
+                "caption": "Đã giải ngân hoàn tất",
+            },
+        ],
+    }
+
+    charts: list[dict[str, Any]] = []
+    if expenses:
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "office_expenses_by_status",
+                "title": "Cơ cấu Đề xuất Chi phí theo Trạng thái",
+                "subtitle": "Đơn vị: Triệu VNĐ · Picare Office",
+                "chart_type": "doughnut",
+                "switchable_types": [],
+                "unit": "tr ₫",
+                "value_format": "vnd_million",
+                "source_system": "OFFICE",
+                "labels": [
+                    _EXPENSE_STATUS_LABELS.get(
+                        str(e.get("status", "")).upper(), str(e.get("status"))
+                    )
+                    for e in expenses
+                ],
+                "datasets": [
+                    {
+                        "label": "Giá trị đề xuất",
+                        "data": [round(_num(e.get("total_amount_vnd")) / 1e6, 1) for e in expenses],
+                        "colors": _CHART_PALETTE[: len(expenses)],
+                    }
+                ],
+                "footnote": None,
+            }
+        )
+    if budgets:
+        top_b = budgets[:6]
+        charts.append(
+            {
+                "kind": "inline_chart",
+                "chart_id": "office_budget_plans",
+                "title": "Hạn mức vs Thực chi theo Kế hoạch Ngân sách",
+                "subtitle": "Đơn vị: Triệu VNĐ · Top kế hoạch mới nhất",
+                "chart_type": "horizontal_bar",
+                "switchable_types": [],
+                "unit": "tr ₫",
+                "value_format": "vnd_million",
+                "source_system": "OFFICE",
+                "labels": [str(b.get("title") or b.get("plan_code") or "")[:24] for b in top_b],
+                "datasets": [
+                    {
+                        "label": "Hạn mức duyệt",
+                        "data": [round(_num(b.get("approved_cap_vnd")) / 1e6, 1) for b in top_b],
+                        "color": "#2563EB",
+                    },
+                    {
+                        "label": "Thực chi + Cam kết",
+                        "data": [
+                            round(
+                                (_num(b.get("actual_vnd")) + _num(b.get("committed_vnd"))) / 1e6,
+                                1,
+                            )
+                            for b in top_b
+                        ],
+                        "color": "#F59E0B",
+                    },
+                ],
+                "footnote": None,
+            }
+        )
+
+    sheets: list[dict[str, Any]] = []
+    if budgets:
+        sheets.append(
+            {
+                "name": "Ke_Hoach_Ngan_Sach",
+                "columns": [
+                    "Mã KH",
+                    "Tiêu đề",
+                    "Phòng ban",
+                    "Năm/Tháng",
+                    "Trạng thái",
+                    "Hạn mức (VNĐ)",
+                    "Cam kết (VNĐ)",
+                    "Thực chi (VNĐ)",
+                ],
+                "rows": [
+                    [
+                        str(b.get("plan_code", "")),
+                        str(b.get("title", "")),
+                        str(b.get("department", "")),
+                        (
+                            f"{b.get('fiscal_year', '')}-M"
+                            f"{b.get('fiscal_month') or b.get('fiscal_quarter') or ''}"
+                        ),
+                        str(b.get("status", "")),
+                        round(_num(b.get("approved_cap_vnd"))),
+                        round(_num(b.get("committed_vnd"))),
+                        round(_num(b.get("actual_vnd"))),
+                    ]
+                    for b in budgets
+                ],
+            }
+        )
+    if expenses:
+        sheets.append(
+            {
+                "name": "Tong_Hop_Chi_Phi",
+                "columns": ["Trạng thái", "Số phiếu", "Tổng giá trị (VNĐ)"],
+                "rows": [
+                    [
+                        _EXPENSE_STATUS_LABELS.get(
+                            str(e.get("status", "")).upper(), str(e.get("status", ""))
+                        ),
+                        int(_num(e.get("request_count"))),
+                        round(_num(e.get("total_amount_vnd"))),
+                    ]
+                    for e in expenses
+                ],
+            }
+        )
+
+    return kpi_grid, charts, sheets
+
+
+def _build_org_visuals(
+    org_data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    depts = list(org_data.get("departments") or [])
+    headcount_rows = list(org_data.get("members_headcount_summary") or [])
+    if not depts:
+        return None, [], []
+
+    total_members = sum(int(_num(r.get("headcount"))) for r in headcount_rows) or sum(
+        int(_num(d.get("member_count"))) for d in depts
+    )
+    active_members = sum(
+        int(_num(r.get("headcount")))
+        for r in headcount_rows
+        if str(r.get("status", "")).upper() in {"ACTIVE", "WORKING", "OFFICIAL"}
+    )
+    top_dept = depts[0] if depts else {}
+
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": "Cơ cấu Tổ chức & Nhân sự (Office)",
+        "subtitle": "Dữ liệu nhân sự & phòng ban trực tiếp từ Picare Office",
+        "source_system": "OFFICE",
+        "metrics": [
+            {
+                "id": "org_dept_count",
+                "label": "Tổng số phòng ban",
+                "value_formatted": f"{len(depts)} phòng",
+                "value_raw": len(depts),
+                "delta_text": None,
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": f"Lớn nhất: {top_dept.get('department_name', '')}",
+            },
+            {
+                "id": "org_total_members",
+                "label": "Tổng nhân sự hệ thống",
+                "value_formatted": f"{_fmt_vn_number(total_members)} người",
+                "value_raw": total_members,
+                "delta_text": (
+                    f"{_fmt_vn_number(active_members)} đang hoạt động"
+                    if active_members > 0
+                    else None
+                ),
+                "delta_direction": "flat",
+                "delta_tone": "positive",
+                "caption": "Theo bảng hồ sơ nhân sự Office",
+            },
+        ],
+    }
+
+    top_depts = [d for d in depts if _num(d.get("member_count")) > 0][:10]
+    charts = (
+        [
+            {
+                "kind": "inline_chart",
+                "chart_id": "office_departments_headcount",
+                "title": "Phân bổ Nhân sự theo Phòng ban",
+                "subtitle": "Đơn vị: Thành viên",
+                "chart_type": "horizontal_bar",
+                "switchable_types": [],
+                "unit": "người",
+                "value_format": "count",
+                "source_system": "OFFICE",
+                "labels": [str(d.get("department_name", ""))[:24] for d in top_depts],
+                "datasets": [
+                    {
+                        "label": "Số thành viên",
+                        "data": [int(_num(d.get("member_count"))) for d in top_depts],
+                        "color": "#2563EB",
+                    }
+                ],
+                "footnote": None,
+            }
+        ]
+        if top_depts
+        else []
+    )
+
+    sheets = [
+        {
+            "name": "Phong_Ban_Office",
+            "columns": ["Phòng ban", "Số thành viên"],
+            "rows": [
+                [str(d.get("department_name", "")), int(_num(d.get("member_count")))]
+                for d in depts
+            ],
+        }
+    ]
+    return kpi_grid, charts, sheets
+
+
+def build_enterprise_visual_bundle(
+    *,
+    message: str,
+    tool_results: list[EnterpriseToolExecution],
+    response_mode: str,
+    has_entity_cards: bool,
+    allow_visuals: bool = True,
+) -> AnalyticsVisualBundle:
+    """
+    Deterministically synthesize verified KPI Cards, Inline Mini Charts, and Export Cards
+    from successful read-only Enterprise DB executions (zero LLM hallucination).
+    """
+    if not allow_visuals or response_mode in {"greeting", "self_intro", "empathy_chat"}:
+        return AnalyticsVisualBundle()
+
+    lowered_guard = " ".join(message.strip().lower().split())
+    if any(cue in lowered_guard for cue in CREATIVE_WRITING_CUES) and not any(
+        tok in lowered_guard for tok in ("biểu đồ", "chart", "bảng số liệu", "xuất")
+    ):
+        return AnalyticsVisualBundle()
+
+    succeeded = {
+        r.tool_name: r.data
+        for r in tool_results
+        if r.status == "success" and r.data
+    }
+    if not succeeded:
+        return AnalyticsVisualBundle()
+
+    # Keep single-record Deep-link Entity queries ultra-clean unless user also asked for
+    # aggregate analytics, charts, or file exports.
+    if has_entity_cards and not _has_aggregate_visual_cue(message):
+        return AnalyticsVisualBundle()
+
+    lowered = " ".join(message.strip().lower().split())
+
+    asks_stock = any(
+        w in lowered
+        for w in (
+            "tồn kho",
+            "ton kho",
+            "tồn khả dụng",
+            "ton kha dung",
+            "wms",
+            "kho ",
+            "kho tổng",
+            "kho online",
+            "cận hạn",
+            "can han",
+            "cận date",
+            "can date",
+            "fefo",
+            "sku",
+            "chuyển kho",
+            "chuyen kho",
+            "điều chuyển",
+            "dieu chuyen",
+            "cháy hàng",
+            "chay hang",
+            "xả tồn",
+            "xa ton",
+            "xả hàng",
+            "xa hang",
+            "chuỗi cung ứng",
+            "chuoi cung ung",
+            "reservation",
+            "giữ chỗ",
+        )
+    )
+    asks_budget = any(
+        w in lowered for w in ("ngân sách", "ngan sach", "budget", "đề xuất chi", "chi phí")
+    )
+    asks_org = any(
+        w in lowered
+        for w in (
+            "nhân sự",
+            "nhan su",
+            "nhân viên",
+            "nhan vien",
+            "phòng ban",
+            "phong ban",
+            "bao nhiêu người",
+            "bao nhieu nguoi",
+            "headcount",
+            "hr",
+        )
+    )
+    asks_oms = any(w in lowered for w in ("oms", "shopee", "tiktok", "gian hàng", "sàn", "ecom"))
+    asks_sfa = any(w in lowered for w in ("sfa", "b2b", "sales", "doanh thu", "doanh số"))
+
+    # Case 1: Combined Executive Overview (both SFA + OMS succeeded & user asked overview/multi)
+    if (
+        "sfa_b2b_sales" in succeeded
+        and "oms_orders_and_finance" in succeeded
+        and asks_oms
+        and (asks_sfa or "tổng hợp" in lowered or "tổng quan" in lowered)
+        and not asks_stock
+    ):
+        sfa_kpi, sfa_chart, sfa_sheets = _build_sfa_visuals(message, succeeded["sfa_b2b_sales"])
+        oms_kpi, oms_charts, oms_sheets = _build_oms_visuals(succeeded["oms_orders_and_finance"])
+        combined_metrics: list[dict[str, Any]] = []
+        if sfa_kpi:
+            combined_metrics.extend(sfa_kpi["metrics"][:2])
+        if oms_kpi:
+            combined_metrics.extend(oms_kpi["metrics"][:2])
+
+        kpi_grid = (
+            {
+                "kind": "kpi_grid",
+                "title": "Bức tranh Doanh thu Đa kênh (SFA B2B & OMS TMĐT)",
+                "subtitle": "Dữ liệu đối soát trực tiếp từ Picare SFA & OMS",
+                "source_system": "MULTI",
+                "metrics": combined_metrics[:4],
+            }
+            if combined_metrics
+            else None
+        )
+        charts = [c for c in [sfa_chart, oms_charts[0] if oms_charts else None] if c is not None]
+        all_sheets = (sfa_sheets[:2] + oms_sheets[:2])[:4]
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_multi_channel_report",
+                    title="Báo cáo Tổng hợp Doanh thu Đa kênh (SFA & OMS)",
+                    description=(
+                        f"Gồm {len(all_sheets)} bảng đối soát dữ liệu thật SFA B2B & OMS TMĐT."
+                    ),
+                    filename_base="picare_doanh_thu_da_kenh",
+                    source_system="MULTI",
+                    sheets=all_sheets,
+                )
+            ]
+            if all_sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts, exports=exports)
+
+    # Case 2: Stock, WMS & Cross-Channel Supply Chain priority
+    if (
+        asks_stock
+        or "cross_channel_supply_demand" in succeeded
+        or "wms_warehouse_stock" in succeeded
+    ) and (
+        "oms_catalog_and_stock" in succeeded
+        or "wms_warehouse_stock" in succeeded
+        or "cross_channel_supply_demand" in succeeded
+    ):
+        wms_payload = succeeded.get("wms_warehouse_stock")
+        supply_payload = succeeded.get("cross_channel_supply_demand")
+        has_live_wms = bool(
+            (wms_payload and wms_payload.get("company_inventory_summary")) or supply_payload
+        )
+        if has_live_wms:
+            kpi_grid, charts, sheets = _build_wms_supply_chain_visuals(
+                message,
+                wms_payload,
+                supply_payload,
+                succeeded.get("oms_catalog_and_stock"),
+            )
+            exports = (
+                [
+                    _make_export_card(
+                        export_id="picare_wms_supply_chain_report",
+                        title="Báo cáo Tồn kho & Chuỗi cung ứng (WMS × OMS × SFA)",
+                        description=(
+                            f"Gồm {len(sheets)} bảng đối soát kho, FEFO & cảnh báo bổ sung đa kênh."
+                        ),
+                        filename_base="picare_chuoi_cung_ung_wms",
+                        source_system="WMS",
+                        sheets=sheets,
+                    )
+                ]
+                if sheets
+                else []
+            )
+            return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+        kpi_grid, charts, sheets = _build_stock_visuals(
+            succeeded.get("oms_catalog_and_stock"),
+            wms_payload,
+        )
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_stock_catalog_report",
+                    title="Báo cáo Tồn kho & SKU Chủ lực (OMS/WMS)",
+                    description=f"Gồm {len(sheets)} bảng: tồn theo thương hiệu, top SKU & cận hạn.",
+                    filename_base="picare_ton_kho_sku",
+                    source_system="OMS",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    # Case 3: Office Budgets & Expenses priority
+    if asks_budget and "office_revenue_and_budgets" in succeeded:
+        kpi_grid, charts, sheets = _build_office_finance_visuals(
+            succeeded["office_revenue_and_budgets"]
+        )
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_office_budget_report",
+                    title="Báo cáo Ngân sách & Đề xuất Chi phí (Office)",
+                    description=(
+                        f"Gồm {len(sheets)} bảng kế hoạch ngân sách & trạng thái giải ngân."
+                    ),
+                    filename_base="picare_ngan_sach_office",
+                    source_system="OFFICE",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    # Case 4: Office Org & HR priority
+    if asks_org and "office_org_and_approvals" in succeeded:
+        kpi_grid, charts, sheets = _build_org_visuals(succeeded["office_org_and_approvals"])
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_office_org_report",
+                    title="Danh sách Phòng ban & Nhân sự (Office)",
+                    description="Tổng hợp cơ cấu nhân sự các phòng ban Picare.",
+                    filename_base="picare_nhan_su_phong_ban",
+                    source_system="OFFICE",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    # Case 5: OMS-specific query
+    if asks_oms and "oms_orders_and_finance" in succeeded and not (
+        "sfa" in lowered or "b2b" in lowered
+    ):
+        kpi_grid, charts, sheets = _build_oms_visuals(succeeded["oms_orders_and_finance"])
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_oms_ecom_report",
+                    title="Báo cáo Doanh thu & Gian hàng TMĐT (OMS)",
+                    description=f"Gồm {len(sheets)} bảng tổng quan pháp nhân, gian hàng & sàn.",
+                    filename_base="picare_oms_ecom",
+                    source_system="OMS",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    # Case 6: SFA B2B sales (default when sfa_b2b_sales ran)
+    if "sfa_b2b_sales" in succeeded:
+        kpi_grid, chart, sheets = _build_sfa_visuals(message, succeeded["sfa_b2b_sales"])
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_sfa_b2b_report",
+                    title="Báo cáo Doanh thu & Đối soát B2B (SFA)",
+                    description=(
+                        f"Gồm {len(sheets)} bảng chuẩn: KPI tháng, độ trễ ghi nhận & top SP B2B."
+                    ),
+                    filename_base="picare_sfa_b2b",
+                    source_system="SFA",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(
+            kpi_grid=kpi_grid,
+            charts=[chart] if chart else [],
+            exports=exports,
+        )
+
+    # Fallbacks for any remaining single succeeded tool
+    if "oms_orders_and_finance" in succeeded:
+        kpi_grid, charts, sheets = _build_oms_visuals(succeeded["oms_orders_and_finance"])
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_oms_ecom_report",
+                    title="Báo cáo Doanh thu & Gian hàng TMĐT (OMS)",
+                    description=f"Gồm {len(sheets)} bảng dữ liệu thật từ Picare OMS.",
+                    filename_base="picare_oms_ecom",
+                    source_system="OMS",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    if "oms_catalog_and_stock" in succeeded or "wms_warehouse_stock" in succeeded:
+        kpi_grid, charts, sheets = _build_stock_visuals(
+            succeeded.get("oms_catalog_and_stock"),
+            succeeded.get("wms_warehouse_stock"),
+        )
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_stock_catalog_report",
+                    title="Báo cáo Tồn kho & Danh mục Sản phẩm",
+                    description=f"Gồm {len(sheets)} bảng dữ liệu thật từ OMS/WMS.",
+                    filename_base="picare_ton_kho",
+                    source_system="OMS",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    if "office_revenue_and_budgets" in succeeded:
+        kpi_grid, charts, sheets = _build_office_finance_visuals(
+            succeeded["office_revenue_and_budgets"]
+        )
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_office_budget_report",
+                    title="Báo cáo Ngân sách & Chi phí (Office)",
+                    description=f"Gồm {len(sheets)} bảng ngân sách & đề xuất chi.",
+                    filename_base="picare_office_finance",
+                    source_system="OFFICE",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    if "office_org_and_approvals" in succeeded:
+        kpi_grid, charts, sheets = _build_org_visuals(succeeded["office_org_and_approvals"])
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_office_org_report",
+                    title="Danh sách Phòng ban & Nhân sự (Office)",
+                    description="Tổng hợp cơ cấu nhân sự các phòng ban Picare.",
+                    filename_base="picare_nhan_su_phong_ban",
+                    source_system="OFFICE",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+
+    return AnalyticsVisualBundle()
+
+
+def build_markdown_fallback_export_card(
+    *,
+    message: str,
+    assistant_content: str,
+    bot_display_name: str,
+) -> dict[str, Any] | None:
+    """
+    When no live DB export was produced but the user explicitly requested a file/report export
+    (e.g. 'xuất báo cáo chiến lược cạnh tranh Hasaki'), synthesize a real downloadable card
+    from any Markdown tables + the full AI narrative.
+    """
+    if not assistant_content.strip() or not wants_export_intent(message):
+        return None
+
+    sheets = extract_markdown_tables(assistant_content)
+    if sheets:
+        return _make_export_card(
+            export_id="ai_generated_table_report",
+            title=f"Báo cáo Tổng hợp · {bot_display_name}",
+            description=(
+                f"Trích xuất {len(sheets)} bảng dữ liệu kèm toàn văn phân tích của "
+                f"{bot_display_name}."
+            ),
+            filename_base="picare_ai_report",
+            source_system="AI",
+            sheets=sheets,
+            formats=["xlsx", "docx", "pdf", "csv", "md"],
+        )
+
+    return _make_export_card(
+        export_id="ai_generated_document_report",
+        title=f"Tài liệu & Báo cáo · {bot_display_name}",
+        description=f"Bản Word (.docx), PDF (.pdf) và Markdown kèm tiêu ngữ từ {bot_display_name}.",
+        filename_base="picare_ai_report",
+        source_system="AI",
+        sheets=[],
+        formats=["docx", "pdf", "md"],
+    )
