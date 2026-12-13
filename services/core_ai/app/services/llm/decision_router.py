@@ -232,8 +232,12 @@ def _build_turn_questions(
         "needs_visual_charts": {
             "type": "noul",
             "instructions": (
-                "Would displaying KPI metric cards or data charts genuinely help this answer? "
-                "Answer NO for speeches, creative writing, greetings, Yes/No, or HR policy text."
+                "Answer YES ONLY if the user explicitly requests a chart/dashboard/visual OR "
+                "asks for an analytical report, multi-period trend, or multi-group comparison "
+                "of live internal Picare metrics (revenue, stock, budget, headcount breakdown). "
+                "Answer NO for simple fact lookups, single SKU/order/employee checks, Yes/No "
+                "questions, how-to/advice/strategy, competitor news, HR policy Q&A, approval/"
+                "delegation actions, drafting emails/documents/speeches, or casual follow-ups."
             ),
         },
         "needs_web_search": {
