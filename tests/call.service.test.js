@@ -649,6 +649,7 @@ test("VoipPushService signs ES256 APNs VoIP pushes, sends FCM v1 high-priority c
     const apnsJwt = VoipPushService.createApnsProviderJwt();
     const verified = jwt.verify(apnsJwt, ecPubPem, { algorithms: ["ES256"] });
     assert.equal(verified.iss, "TEAM123456");
+    assert.equal(typeof verified.iat, "number");
 
     // 2. Verify APNs HTTP/2 headers (apns-topic .voip, apns-push-type voip) & 410 token invalidation
     const apnsRequests = [];

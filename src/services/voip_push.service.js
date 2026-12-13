@@ -132,7 +132,6 @@ class VoipPushService {
       {
         algorithm: "ES256",
         header: { alg: "ES256", kid: apnsCfg.keyId },
-        noTimestamp: true,
       },
     );
 
@@ -293,7 +292,7 @@ class VoipPushService {
         exp: nowSec + 3600,
       },
       serviceAccount.privateKey,
-      { algorithm: "RS256", noTimestamp: true },
+      { algorithm: "RS256" },
     );
 
     const res = await fetchFn(GOOGLE_OAUTH_TOKEN_URL, {
