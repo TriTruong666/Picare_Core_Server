@@ -49,13 +49,37 @@ class ConversationSummaryResponse(BaseModel):
     simulated_role: str | None = None
     message_count: int
     last_message_at: datetime | None = None
+    is_pinned: bool = False
+    pinned_at: datetime | None = None
+    is_streaming: bool = False
+    active_run_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
 
 class ConversationPatchRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
+    pinned: bool | None = None
     archived: bool | None = None
+
+
+class LibraryItemResponse(BaseModel):
+    id: str
+    kind: Literal["image", "video", "file"]
+    origin: Literal["ai_export", "user_upload"]
+    name: str
+    subtitle: str = ""
+    extension: str = ""
+    mime_type: str = ""
+    size_bytes: int | None = None
+    conversation_id: uuid.UUID
+    conversation_title: str = ""
+    message_id: uuid.UUID
+    export_id: str | None = None
+    upload_id: str | None = None
+    filename_base: str | None = None
+    formats: list[str] = Field(default_factory=list)
+    created_at: datetime
 
 
 class ChatMessageResponse(BaseModel):
@@ -94,6 +118,31 @@ class ExecutiveActionExecuteRequest(BaseModel):
     note: str | None = Field(default=None, max_length=600)
     directive_body: str | None = Field(default=None, max_length=1000)
     due_label: str | None = Field(default=None, max_length=80)
+
+
+class PinoteAssistRequest(BaseModel):
+    mode: Literal["organize", "extract_schedule", "suggest_meta"] = "organize"
+    title: str = Field(default="", max_length=250)
+    content: str = Field(default="", max_length=16000)
+    existing_tags: list[str] = Field(default_factory=list)
+
+
+class PinoteActionStatusPatchRequest(BaseModel):
+    status: Literal["saved", "dismissed"] = "saved"
+    saved_note_id: str | None = Field(default=None, max_length=80)
+    title: str | None = Field(default=None, max_length=200)
+    content: str | None = Field(default=None, max_length=8000)
+    schedule: dict[str, Any] | None = None
+
+
+class MeetingActionStatusPatchRequest(BaseModel):
+    status: Literal["created", "dismissed"] = "created"
+    meeting_id: str | None = Field(default=None, max_length=80)
+    meeting_code: str | None = Field(default=None, max_length=40)
+    title: str | None = Field(default=None, max_length=255)
+    time_label: str | None = Field(default=None, max_length=120)
+    invited_count: int | None = Field(default=None, ge=0, le=5000)
+    meeting_status: str | None = Field(default=None, max_length=32)
 
 
 class ChatTraceResponse(BaseModel):
