@@ -283,6 +283,55 @@ const updateEntityCardSnapshotSchema = [
     .withMessage("snapshotPatch phải là một object"),
 ];
 
+const blockChatUserSchema = [
+  body("blockedUserId").isUUID().withMessage("blockedUserId phải là UUID hợp lệ"),
+  body("reason")
+    .optional({ nullable: true })
+    .isString()
+    .isLength({ max: 500 })
+    .withMessage("Lý do tối đa 500 ký tự"),
+];
+
+const blockedUserParamSchema = [
+  param("blockedUserId")
+    .isUUID()
+    .withMessage("blockedUserId phải là UUID hợp lệ"),
+];
+
+const createChatReportSchema = [
+  body("targetType")
+    .isIn(["chat_message", "chat_user", "conversation"])
+    .withMessage("targetType không hợp lệ"),
+  body("targetId")
+    .isString()
+    .trim()
+    .isLength({ min: 1, max: 255 })
+    .withMessage("targetId không hợp lệ"),
+  body("targetUserId")
+    .optional({ nullable: true })
+    .isUUID()
+    .withMessage("targetUserId phải là UUID hợp lệ"),
+  body("conversationId")
+    .optional({ nullable: true })
+    .custom(isValidConversationIdentifier)
+    .withMessage("conversationId không hợp lệ"),
+  body("reasonCode")
+    .isIn([
+      "HARASSMENT",
+      "HATE_SPEECH",
+      "INAPPROPRIATE_CONTENT",
+      "SPAM",
+      "CONFIDENTIAL_LEAK",
+      "OTHER",
+    ])
+    .withMessage("reasonCode không hợp lệ"),
+  body("detail")
+    .optional({ nullable: true })
+    .isString()
+    .isLength({ max: 1000 })
+    .withMessage("Mô tả tối đa 1000 ký tự"),
+];
+
 module.exports = {
   MessageDTO,
   ConversationDTO,
@@ -299,4 +348,7 @@ module.exports = {
   reactionSchema,
   attachmentUploadTicketSchema,
   updateEntityCardSnapshotSchema,
+  blockChatUserSchema,
+  blockedUserParamSchema,
+  createChatReportSchema,
 };

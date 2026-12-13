@@ -71,6 +71,11 @@ class AuthService {
     }
     if (user.status === USER_STATUS.INACTIVE) {
       if (
+        user.deactivatedReason === USER_DEACTIVATION_REASONS.USER_SELF_DELETE
+      ) {
+        throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_DELETED);
+      }
+      if (
         user.deactivatedReason === USER_DEACTIVATION_REASONS.INTERNSHIP_EXPIRED
       ) {
         throw new ForbiddenException(ErrorCodes.AUTH_INTERNSHIP_EXPIRED);
@@ -591,6 +596,178 @@ class AuthService {
       passwordChangedAt: user.passwordChangedAt || new Date(),
       ...(nextToken ? { token: nextToken } : {}),
       ...(nextSession ? { sessionId: nextSession.id } : {}),
+    };
+  }
+
+  /**
+   * Self-service Account Deletion (Apple Guideline 5.1.1(v) compliant).
+   * Phase 1 (Immediate): verifies current password, locks account (status=INACTIVE,
+   * deactivatedReason=USER_SELF_DELETE), bumps sessionVersion, clears push tokens,
+   * 2FA & trusted IPs, revokes all device sessions, and disconnects all active sockets.
+   * Phase 2 (Scheduled +7 days): logs a PENDING_PURGE deletion request for full PII
+   * anonymization while preserving legally required accounting/HR audit records.
+   */
+  static async deleteAccount({
+    userId,
+    currentPassword,
+    reasonCode = "OTHER",
+    reasonDetail = null,
+    ipAddress = null,
+    sessionId = null,
+  }) {
+    const user = await User.findOne({ where: { userId } });
+    if (!user) {
+      throw new UnauthorizedException(ErrorCodes.USER_NOT_FOUND);
+    }
+
+    const isMatch = await user.comparePassword(String(currentPassword || ""));
+    if (!isMatch) {
+      throw new BadRequestException(ErrorCodes.AUTH_PASSWORD_INCORRECT);
+    }
+
+    const now = new Date();
+    const gracePeriodDays = 7;
+    const scheduledPurgeAt = new Date(
+      now.getTime() + gracePeriodDays * 24 * 60 * 60 * 1000,
+    );
+    const cleanReasonCode = String(reasonCode || "OTHER")
+      .trim()
+      .toUpperCase()
+      .slice(0, 64);
+    const cleanReasonDetail =
+      typeof reasonDetail === "string" && reasonDetail.trim()
+        ? reasonDetail.trim().slice(0, 500)
+        : null;
+    const normalizedIp = ipAddress ? normalizeIpAddress(ipAddress) : null;
+
+    const UserPushToken = require("../models/user_push_token.model");
+    const UserTwoFactor = require("../models/user_two_factor.model");
+    const { QueryTypes } = require("sequelize");
+
+    const transaction = await User.sequelize.transaction();
+    try {
+      await User.sequelize.query(
+        `
+        INSERT INTO account_deletion_requests (
+          user_id,
+          email,
+          reason_code,
+          reason_detail,
+          status,
+          scheduled_purge_at,
+          requested_ip,
+          metadata,
+          "createdAt",
+          "updatedAt"
+        )
+        VALUES (
+          :userId,
+          :email,
+          :reasonCode,
+          :reasonDetail,
+          'PENDING_PURGE',
+          :scheduledPurgeAt,
+          :requestedIp,
+          :metadata::jsonb,
+          NOW(),
+          NOW()
+        )
+        `,
+        {
+          replacements: {
+            userId: user.userId,
+            email: user.email,
+            reasonCode: cleanReasonCode,
+            reasonDetail: cleanReasonDetail,
+            scheduledPurgeAt,
+            requestedIp: normalizedIp,
+            metadata: JSON.stringify({
+              sessionId: sessionId || null,
+              role: user.role,
+              gracePeriodDays,
+            }),
+          },
+          type: QueryTypes.INSERT,
+          transaction,
+        },
+      );
+
+      await user.update(
+        {
+          status: USER_STATUS.INACTIVE,
+          deactivatedReason: USER_DEACTIVATION_REASONS.USER_SELF_DELETE,
+          deactivatedAt: now,
+          isOnline: false,
+          logoutAt: now,
+          trustedIps: [],
+          trustedIpRecords: [],
+        },
+        { transaction },
+      );
+
+      await UserPushToken.destroy({
+        where: { userId: user.userId },
+        transaction,
+      });
+
+      await UserTwoFactor.destroy({
+        where: { userId: user.userId },
+        transaction,
+      });
+
+      await transaction.commit();
+    } catch (error) {
+      if (!transaction.finished) await transaction.rollback();
+      throw error;
+    }
+
+    try {
+      const UserSessionService = require("./user_session.service");
+      await UserSessionService.revokeAllSessionsForUser({
+        userId: user.userId,
+        reason: "USER_SELF_DELETE",
+      });
+    } catch {
+      // non-blocking
+    }
+
+    try {
+      await JWTService.invalidateUserCache(user.userId);
+    } catch {
+      // non-blocking
+    }
+
+    try {
+      SocketService.disconnectUser(user.userId, "account_deleted");
+    } catch {
+      // non-blocking
+    }
+
+    try {
+      const SecurityAuditService = require("./security_audit.service");
+      void SecurityAuditService.record({
+        userId: user.userId,
+        eventType: "ACCOUNT_DELETION_REQUESTED",
+        sessionId: sessionId || null,
+        ipAddress: normalizedIp,
+        metadata: {
+          reasonCode: cleanReasonCode,
+          scheduledPurgeAt: scheduledPurgeAt.toISOString(),
+          gracePeriodDays,
+        },
+      });
+    } catch {
+      // non-blocking
+    }
+
+    return {
+      deleted: true,
+      status: "PENDING_PURGE",
+      deactivatedAt: now.toISOString(),
+      scheduledPurgeAt: scheduledPurgeAt.toISOString(),
+      gracePeriodDays,
+      message:
+        "Tài khoản của bạn đã được khóa ngay lập tức và chuyển sang hàng đợi ẩn danh dữ liệu sau 7 ngày.",
     };
   }
 }
