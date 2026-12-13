@@ -206,6 +206,28 @@ const ErrorCodes = {
     message: "Vui lòng đăng nhập lại trên thiết bị này để đồng bộ mã phiên bảo mật",
     statusCode: 400,
   },
+  AUTH_ACCOUNT_DELETED: {
+    code: "ERR_AUTH_032",
+    message:
+      "Tài khoản này đã được yêu cầu xóa và không còn hoạt động. Vui lòng liên hệ Phòng Nhân sự hoặc IT Picare nếu cần hỗ trợ.",
+    statusCode: 403,
+  },
+  AUTH_PASSWORD_INCORRECT: {
+    code: "ERR_AUTH_033",
+    message: "Mật khẩu xác nhận không chính xác",
+    statusCode: 400,
+  },
+  CHAT_USER_BLOCKED: {
+    code: "ERR_CHAT_BLOCKED",
+    message:
+      "Không thể nhắn tin hoặc gọi điện do một trong hai người dùng đã chặn nhau.",
+    statusCode: 403,
+  },
+  CHAT_CANNOT_BLOCK_SELF: {
+    code: "ERR_CHAT_SELF_BLOCK",
+    message: "Bạn không thể tự chặn chính mình",
+    statusCode: 400,
+  },
   CLIENT_NOT_FOUND: {
     code: "ERR_CLIENT_001",
     message: "Không tìm thấy client hệ thống",
