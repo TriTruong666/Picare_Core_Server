@@ -18,6 +18,9 @@ const {
   reactionSchema,
   attachmentUploadTicketSchema,
   updateEntityCardSnapshotSchema,
+  blockChatUserSchema,
+  blockedUserParamSchema,
+  createChatReportSchema,
 } = require("../schemas/chat.schema");
 
 const upload = multer({
@@ -548,5 +551,17 @@ router.get("/deep-link/resolve", ChatController.resolveDeepLink);
  *       - cookieAuth: []
  */
 router.get("/link-preview", ChatController.getLinkPreview);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// USER BLOCKS & SAFETY REPORTS (App Store Guideline 1.2)
+// ─────────────────────────────────────────────────────────────────────────────
+router.get("/blocks", ChatController.listBlockedUsers);
+router.post("/blocks", blockChatUserSchema, ChatController.blockUser);
+router.delete(
+  "/blocks/:blockedUserId",
+  blockedUserParamSchema,
+  ChatController.unblockUser,
+);
+router.post("/reports", createChatReportSchema, ChatController.createSafetyReport);
 
 module.exports = router;

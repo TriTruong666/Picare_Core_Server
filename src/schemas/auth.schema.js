@@ -77,6 +77,28 @@ const resetPasswordSchema = [
     .withMessage("Mật khẩu mới phải có ít nhất 6 ký tự"),
 ];
 
+const deleteAccountSchema = [
+  body("currentPassword")
+    .isString()
+    .isLength({ min: 1, max: 255 })
+    .withMessage("Vui lòng nhập mật khẩu hiện tại để xác nhận xóa tài khoản"),
+  body("reasonCode")
+    .optional()
+    .isIn([
+      "LEAVING_COMPANY",
+      "PRIVACY_CONCERN",
+      "NOT_NEEDED",
+      "DUPLICATE_ACCOUNT",
+      "OTHER",
+    ])
+    .withMessage("Mã lý do không hợp lệ"),
+  body("reasonDetail")
+    .optional({ nullable: true })
+    .isString()
+    .isLength({ max: 500 })
+    .withMessage("Chi tiết lý do tối đa 500 ký tự"),
+];
+
 module.exports = {
   loginSchema,
   registerSchema,
@@ -89,4 +111,5 @@ module.exports = {
   verifyForgotPasswordSchema,
   resendForgotPasswordCodeSchema,
   resetPasswordSchema,
+  deleteAccountSchema,
 };
