@@ -6,7 +6,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.services.export_builder import build_default_doc_meta, extract_markdown_tables
-from app.services.tools.enterprise_tools import CREATIVE_WRITING_CUES, EnterpriseToolExecution
+from app.services.tools.enterprise_tools import (
+    CREATIVE_WRITING_CUES,
+    EnterpriseToolExecution,
+    _extract_sku_code,
+)
 
 _MONTH_MENTION_RE = re.compile(
     r"(?:tháng|thang|\bt)\s*(\d{1,2})(?:\s*[/.-]\s*(20\d{2}))?",
@@ -35,30 +39,83 @@ _EXPORT_INTENT_CUES: tuple[str, ...] = (
     ".csv",
 )
 
-_AGGREGATE_VISUAL_CUES: tuple[str, ...] = (
+_EXPLICIT_CHART_CUES: tuple[str, ...] = (
+    "biểu đồ",
+    "bieu do",
+    "vẽ biểu đồ",
+    "ve bieu do",
+    "chart",
+    "graph",
+    "dashboard",
+    "trực quan",
+    "truc quan",
+)
+
+_ANALYTICAL_VISUAL_VERBS: tuple[str, ...] = (
+    "báo cáo",
+    "bao cao",
+    "tổng quan",
+    "tong quan",
+    "tổng hợp",
+    "tong hop",
+    "bức tranh",
+    "buc tranh",
+    "so sánh",
+    "so sanh",
+    "đánh giá",
+    "danh gia",
+    "phân tích",
+    "phan tich",
+    "thống kê",
+    "thong ke",
+    "biến động",
+    "bien dong",
+    "xu hướng",
+    "xu huong",
+    "tăng trưởng",
+    "tang truong",
+    "tỷ trọng",
+    "ty trong",
+    "tỉ trọng",
+    "ti trong",
+    "cơ cấu",
+    "co cau",
+    "phân bổ",
+    "phan bo",
+    "xếp hạng",
+    "xep hang",
+    "top ",
+    "tình hình",
+    "tinh hinh",
+    "hiệu suất",
+    "hieu suat",
+    "hiệu quả",
+    "hieu qua",
+    "đối chiếu",
+    "doi chieu",
+    "cảnh báo bổ sung",
+    "canh bao bo sung",
+    "cảnh báo tồn",
+    "canh bao ton",
+)
+
+_QUANTITATIVE_METRIC_CUES: tuple[str, ...] = (
     "doanh thu",
     "doanh số",
     "doanh so",
     "giá trị đơn bán",
     "thực thu",
-    "tổng quan",
-    "tong quan",
-    "tình hình",
-    "tinh hinh",
-    "biểu đồ",
-    "bieu do",
-    "chart",
+    "thuc thu",
+    "đơn hàng",
+    "don hang",
+    "kinh doanh",
     "kpi",
     "chỉ số",
     "chi so",
-    "đánh giá",
-    "danh gia",
-    "so sánh",
-    "so sanh",
-    "báo cáo",
-    "bao cao",
     "tồn kho",
     "ton kho",
+    "tồn khả dụng",
+    "ton kha dung",
     "cận date",
     "can date",
     "cận hạn",
@@ -76,28 +133,187 @@ _AGGREGATE_VISUAL_CUES: tuple[str, ...] = (
     "xa hang",
     "chuỗi cung ứng",
     "chuoi cung ung",
-    "reservation",
-    "giữ chỗ",
-    "giu cho",
-    "vận đơn",
-    "van don",
-    "nhãn hàng",
-    "thuong hieu",
-    "thương hiệu",
+    "kho online",
+    "kho tổng",
+    "kho tong",
+    "wms",
+    "oms",
+    "sfa",
+    "shopee",
+    "tiktok",
+    "gian hàng",
+    "gian hang",
+    "bán chạy",
+    "ban chay",
     "ngân sách",
     "ngan sach",
+    "budget",
     "chi phí",
     "chi phi",
+    "giải ngân",
+    "giai ngan",
     "nhân sự",
     "nhan su",
     "phòng ban",
     "phong ban",
-    "bán chạy",
-    "ban chay",
-    "xu hướng",
-    "xu huong",
-    "tháng ",
-    "thang ",
+    "headcount",
+)
+
+_NON_VISUAL_SUPPRESSION_CUES: tuple[str, ...] = (
+    *CREATIVE_WRITING_CUES,
+    # Drafting / communications / formal documents
+    "viết email",
+    "viet email",
+    "soạn email",
+    "soan email",
+    "soạn tin nhắn",
+    "soan tin nhan",
+    "gửi tin nhắn",
+    "gui tin nhan",
+    "soạn thông báo",
+    "soan thong bao",
+    "soạn tờ trình",
+    "soan to trinh",
+    "soạn biên bản",
+    "soan bien ban",
+    "lập biên bản",
+    "lap bien ban",
+    "mẫu hợp đồng",
+    "mau hop dong",
+    "kịch bản",
+    "kich ban",
+    # Definitions, procedures, policies & HR rules
+    "là gì",
+    "la gi",
+    "viết tắt",
+    "viet tat",
+    "khác gì",
+    "khac gi",
+    "khác nhau",
+    "khac nhau",
+    "quy trình",
+    "quy trinh",
+    "quy định",
+    "quy dinh",
+    "chính sách",
+    "chinh sach",
+    "thủ tục",
+    "thu tuc",
+    "hướng dẫn",
+    "huong dan",
+    "cách làm",
+    "cach lam",
+    "công thức",
+    "cong thuc",
+    "nghỉ phép",
+    "nghi phep",
+    "chấm công",
+    "cham cong",
+    "thử việc",
+    "thu viec",
+    # Advice / brainstorming / external competitor news / follow-ups
+    "làm sao",
+    "lam sao",
+    "làm thế nào",
+    "lam the nao",
+    "nên làm gì",
+    "nen lam gi",
+    "bước tiếp theo",
+    "buoc tiep theo",
+    "gợi ý cách",
+    "goi y cach",
+    "gợi ý chiến lược",
+    "goi y chien luoc",
+    "tư vấn cách",
+    "tu van cach",
+    "tư vấn sản phẩm",
+    "tu van san pham",
+    "phù hợp cho da",
+    "phu hop cho da",
+    "đối thủ",
+    "doi thu",
+    "hasaki",
+    "watsons",
+    "guardian",
+    "cạnh tranh",
+    "canh tranh",
+    "có gì mới",
+    "co gi moi",
+    "chiến dịch mới",
+    "chien dich moi",
+    # Pinote note creation & Meeting Room scheduling (have dedicated action cards)
+    "pinote",
+    "note lại",
+    "note lai",
+    "note giúp",
+    "note giup",
+    "note dùm",
+    "note dum",
+    "viết note",
+    "viet note",
+    "ghi chú",
+    "ghi chu",
+    "nhắc lịch",
+    "lên lịch họp",
+    "len lich hop",
+    "tạo cuộc họp",
+    "tao cuoc hop",
+    "đặt lịch họp",
+    "dat lich hop",
+    "mở phòng họp",
+    "mo phong hop",
+    "nhac lich",
+    # Executive actions / approvals / delegations (already have dedicated action cards)
+    "duyệt phiếu",
+    "duyet phieu",
+    "duyệt chi",
+    "duyet chi",
+    "phê duyệt chi",
+    "phe duyet chi",
+    "chờ duyệt",
+    "cho duyet",
+    "cần duyệt",
+    "can duyet",
+    "giao việc",
+    "giao viec",
+    "chỉ đạo",
+    "chi dao",
+    "nhắc team",
+    "nhac team",
+    "nhắc phòng",
+    "nhac phong",
+    "nhắc bộ phận",
+    "nhac bo phan",
+    # Quick single-fact / single-person / single-item lookups
+    "ai là",
+    "ai la",
+    "trưởng phòng",
+    "truong phong",
+    "thuộc phòng ban",
+    "thuoc phong ban",
+    "có bán không",
+    "co ban khong",
+    "còn hàng không",
+    "con hang khong",
+    "còn không",
+    "con khong",
+    "còn tồn không",
+    "con ton khong",
+    "giá bao nhiêu",
+    "gia bao nhieu",
+    "mất bao lâu",
+    "mat bao lau",
+    "có được không",
+    "co duoc khong",
+    "có cần",
+    "co can",
+    "có nên",
+    "co nen",
+)
+
+_AGGREGATE_VISUAL_CUES: tuple[str, ...] = (
+    *_EXPLICIT_CHART_CUES,
+    *_ANALYTICAL_VISUAL_VERBS,
     *_EXPORT_INTENT_CUES,
 )
 
@@ -127,6 +343,11 @@ class AnalyticsVisualBundle:
     exports: list[dict[str, Any]] = field(default_factory=list)
 
 
+def wants_explicit_chart(message: str) -> bool:
+    lowered = " ".join(message.strip().lower().split())
+    return any(cue in lowered for cue in _EXPLICIT_CHART_CUES)
+
+
 def wants_export_intent(message: str) -> bool:
     lowered = " ".join(message.strip().lower().split())
     return any(cue in lowered for cue in _EXPORT_INTENT_CUES)
@@ -135,6 +356,79 @@ def wants_export_intent(message: str) -> bool:
 def _has_aggregate_visual_cue(message: str) -> bool:
     lowered = " ".join(message.strip().lower().split())
     return any(cue in lowered for cue in _AGGREGATE_VISUAL_CUES)
+
+
+def should_emit_visual_charts(
+    *,
+    message: str,
+    response_mode: str,
+    has_entity_cards: bool,
+    allow_visuals: bool = True,
+    decision_needs_charts: float | None = None,
+) -> bool:
+    """
+    Strict opt-in gate deciding whether inline charts & KPI summary cards genuinely
+    add value to this turn. Prevents dumping irrelevant charts onto quick Q&A,
+    single-fact/SKU/employee lookups, advice, policy text, or follow-up turns.
+    """
+    lowered = " ".join(message.strip().lower().split())
+    if not lowered:
+        return False
+
+    explicit_chart = wants_explicit_chart(lowered)
+    if not allow_visuals:
+        return False
+
+    if response_mode in {"greeting", "self_intro", "empathy_chat"}:
+        return False
+
+    # User explicitly requested a chart/dashboard -> honor immediately
+    if explicit_chart:
+        return True
+
+    # Brevity / quick factual answers never need visual dashboard clutter
+    if response_mode == "quick_answer":
+        return False
+
+    # Hard-suppress for creative writing, emails, policies, advice, competitor news,
+    # approval/delegation actions, and single-fact lookups
+    if any(cue in lowered for cue in _NON_VISUAL_SUPPRESSION_CUES):
+        return False
+
+    # Single-record Entity Card lookups stay clean unless user explicitly asked for
+    # a broad report/overview/comparison alongside the single record
+    has_analytical_verb = any(cue in lowered for cue in _ANALYTICAL_VISUAL_VERBS)
+    has_strong_aggregate_verb = any(
+        cue in lowered
+        for cue in ("báo cáo", "bao cao", "tổng quan", "tong quan", "so sánh", "so sanh", "thống kê", "thong ke")
+    )
+    if has_entity_cards and not has_strong_aggregate_verb:
+        return False
+
+    # Single specific SKU lookup (e.g. "Kiểm tra SKU SVR001") should NOT emit
+    # a whole company-wide warehouse bar chart unless user asked for an overview/report
+    if _extract_sku_code(lowered) is not None and not has_strong_aggregate_verb:
+        return False
+
+    # If Gemini Decision 1 ran and gave low visual confidence, respect its suppression
+    if decision_needs_charts is not None and decision_needs_charts < 0.55:
+        return False
+
+    has_metric = any(cue in lowered for cue in _QUANTITATIVE_METRIC_CUES)
+    if not has_metric:
+        return False
+
+    # Multi-period comparison (e.g. "doanh thu tháng 10 với tháng 11") warrants visual chart
+    month_mentions = _MONTH_MENTION_RE.findall(lowered)
+    if len(month_mentions) >= 2:
+        return True
+
+    # Genuine analytical report / overview / trend / breakdown / comparison
+    if has_analytical_verb:
+        return True
+
+    # High-confidence Gemini Decision 1 confirmation on a quantitative metric query
+    return bool(decision_needs_charts is not None and decision_needs_charts >= 0.78)
 
 
 def _num(value: Any) -> float:
@@ -1564,18 +1858,29 @@ def build_enterprise_visual_bundle(
     response_mode: str,
     has_entity_cards: bool,
     allow_visuals: bool = True,
+    decision_needs_charts: float | None = None,
 ) -> AnalyticsVisualBundle:
     """
     Deterministically synthesize verified KPI Cards, Inline Mini Charts, and Export Cards
-    from successful read-only Enterprise DB executions (zero LLM hallucination).
+    from successful read-only Enterprise DB executions — strictly opt-in so charts ONLY
+    appear when the user genuinely needs visual analytics, comparisons, or trends.
     """
     if not allow_visuals or response_mode in {"greeting", "self_intro", "empathy_chat"}:
         return AnalyticsVisualBundle()
 
-    lowered_guard = " ".join(message.strip().lower().split())
-    if any(cue in lowered_guard for cue in CREATIVE_WRITING_CUES) and not any(
-        tok in lowered_guard for tok in ("biểu đồ", "chart", "bảng số liệu", "xuất")
-    ):
+    lowered = " ".join(message.strip().lower().split())
+    explicit_chart = wants_explicit_chart(lowered)
+    wants_export = wants_export_intent(lowered)
+    emit_charts = should_emit_visual_charts(
+        message=message,
+        response_mode=response_mode,
+        has_entity_cards=has_entity_cards,
+        allow_visuals=allow_visuals,
+        decision_needs_charts=decision_needs_charts,
+    )
+
+    # If user neither needs visual charts/KPIs nor asked for a data export, emit ZERO clutter!
+    if not emit_charts and not wants_export:
         return AnalyticsVisualBundle()
 
     succeeded = {
@@ -1586,12 +1891,19 @@ def build_enterprise_visual_bundle(
     if not succeeded:
         return AnalyticsVisualBundle()
 
-    # Keep single-record Deep-link Entity queries ultra-clean unless user also asked for
-    # aggregate analytics, charts, or file exports.
-    if has_entity_cards and not _has_aggregate_visual_cue(message):
-        return AnalyticsVisualBundle()
-
-    lowered = " ".join(message.strip().lower().split())
+    def _finalize(
+        kpi_grid: dict[str, Any] | None,
+        charts: list[dict[str, Any]],
+        exports: list[dict[str, Any]],
+    ) -> AnalyticsVisualBundle:
+        include_exports = wants_export or (
+            emit_charts and response_mode == "analytical_report"
+        )
+        return AnalyticsVisualBundle(
+            kpi_grid=kpi_grid if emit_charts else None,
+            charts=charts[:2] if emit_charts else [],
+            exports=exports if include_exports else [],
+        )
 
     asks_stock = any(
         w in lowered
@@ -1627,7 +1939,7 @@ def build_enterprise_visual_bundle(
         )
     )
     asks_budget = any(
-        w in lowered for w in ("ngân sách", "ngan sach", "budget", "đề xuất chi", "chi phí")
+        w in lowered for w in ("ngân sách", "ngan sach", "budget", "đề xuất chi", "chi phí", "giải ngân")
     )
     asks_org = any(
         w in lowered
@@ -1638,21 +1950,27 @@ def build_enterprise_visual_bundle(
             "nhan vien",
             "phòng ban",
             "phong ban",
+            "cơ cấu",
+            "co cau",
             "bao nhiêu người",
             "bao nhieu nguoi",
             "headcount",
             "hr",
         )
     )
-    asks_oms = any(w in lowered for w in ("oms", "shopee", "tiktok", "gian hàng", "sàn", "ecom"))
-    asks_sfa = any(w in lowered for w in ("sfa", "b2b", "sales", "doanh thu", "doanh số"))
+    asks_oms = any(w in lowered for w in ("oms", "shopee", "tiktok", "gian hàng", "sàn", "ecom", "đa kênh", "da kenh"))
+    asks_explicit_sfa = any(w in lowered for w in ("sfa", "b2b", "đa kênh", "da kenh"))
+    asks_sfa = asks_explicit_sfa or any(
+        w in lowered
+        for w in ("sales", "doanh thu", "doanh số", "doanh so", "kinh doanh")
+    )
 
-    # Case 1: Combined Executive Overview (both SFA + OMS succeeded & user asked overview/multi)
+    # Case 1: Combined Executive Overview (both SFA + OMS succeeded & user asked multi-channel/overview)
     if (
         "sfa_b2b_sales" in succeeded
         and "oms_orders_and_finance" in succeeded
         and asks_oms
-        and (asks_sfa or "tổng hợp" in lowered or "tổng quan" in lowered)
+        and (asks_explicit_sfa or "tổng hợp" in lowered or "tổng quan" in lowered)
         and not asks_stock
     ):
         sfa_kpi, sfa_chart, sfa_sheets = _build_sfa_visuals(message, succeeded["sfa_b2b_sales"])
@@ -1692,14 +2010,10 @@ def build_enterprise_visual_bundle(
             if all_sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts, exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
     # Case 2: Stock, WMS & Cross-Channel Supply Chain priority
-    if (
-        asks_stock
-        or "cross_channel_supply_demand" in succeeded
-        or "wms_warehouse_stock" in succeeded
-    ) and (
+    if asks_stock and (
         "oms_catalog_and_stock" in succeeded
         or "wms_warehouse_stock" in succeeded
         or "cross_channel_supply_demand" in succeeded
@@ -1732,7 +2046,7 @@ def build_enterprise_visual_bundle(
                 if sheets
                 else []
             )
-            return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+            return _finalize(kpi_grid, charts, exports)
 
         kpi_grid, charts, sheets = _build_stock_visuals(
             succeeded.get("oms_catalog_and_stock"),
@@ -1752,7 +2066,7 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
     # Case 3: Office Budgets & Expenses priority
     if asks_budget and "office_revenue_and_budgets" in succeeded:
@@ -1775,7 +2089,7 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
     # Case 4: Office Org & HR priority
     if asks_org and "office_org_and_approvals" in succeeded:
@@ -1794,7 +2108,7 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
     # Case 5: OMS-specific query
     if asks_oms and "oms_orders_and_finance" in succeeded and not (
@@ -1815,9 +2129,34 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
-    # Case 6: SFA B2B sales (default when sfa_b2b_sales ran)
+    # Case 6: SFA B2B sales (only when user actually asked about SFA/revenue/sales)
+    if asks_sfa and "sfa_b2b_sales" in succeeded:
+        kpi_grid, chart, sheets = _build_sfa_visuals(message, succeeded["sfa_b2b_sales"])
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_sfa_b2b_report",
+                    title="Báo cáo Doanh thu & Đối soát B2B (SFA)",
+                    description=(
+                        f"Gồm {len(sheets)} bảng chuẩn: KPI tháng, độ trễ ghi nhận & top SP B2B."
+                    ),
+                    filename_base="picare_sfa_b2b",
+                    source_system="SFA",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return _finalize(kpi_grid, [chart] if chart else [], exports)
+
+    # Fallback ONLY when the user EXPLICITLY requested a chart ("vẽ biểu đồ") or data export
+    # (e.g., short follow-up "vẽ biểu đồ đi" / "xuất file Excel đi") — NEVER dump unsolicited charts!
+    if not explicit_chart and not wants_export:
+        return AnalyticsVisualBundle()
+
     if "sfa_b2b_sales" in succeeded:
         kpi_grid, chart, sheets = _build_sfa_visuals(message, succeeded["sfa_b2b_sales"])
         exports = (
@@ -1836,13 +2175,8 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(
-            kpi_grid=kpi_grid,
-            charts=[chart] if chart else [],
-            exports=exports,
-        )
+        return _finalize(kpi_grid, [chart] if chart else [], exports)
 
-    # Fallbacks for any remaining single succeeded tool
     if "oms_orders_and_finance" in succeeded:
         kpi_grid, charts, sheets = _build_oms_visuals(succeeded["oms_orders_and_finance"])
         exports = (
@@ -1859,13 +2193,23 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
-    if "oms_catalog_and_stock" in succeeded or "wms_warehouse_stock" in succeeded:
-        kpi_grid, charts, sheets = _build_stock_visuals(
-            succeeded.get("oms_catalog_and_stock"),
-            succeeded.get("wms_warehouse_stock"),
-        )
+    if "oms_catalog_and_stock" in succeeded or "wms_warehouse_stock" in succeeded or "cross_channel_supply_demand" in succeeded:
+        wms_payload = succeeded.get("wms_warehouse_stock")
+        supply_payload = succeeded.get("cross_channel_supply_demand")
+        if (wms_payload and wms_payload.get("company_inventory_summary")) or supply_payload:
+            kpi_grid, charts, sheets = _build_wms_supply_chain_visuals(
+                message,
+                wms_payload,
+                supply_payload,
+                succeeded.get("oms_catalog_and_stock"),
+            )
+        else:
+            kpi_grid, charts, sheets = _build_stock_visuals(
+                succeeded.get("oms_catalog_and_stock"),
+                wms_payload,
+            )
         exports = (
             [
                 _make_export_card(
@@ -1880,7 +2224,7 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
     if "office_revenue_and_budgets" in succeeded:
         kpi_grid, charts, sheets = _build_office_finance_visuals(
@@ -1900,7 +2244,7 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
     if "office_org_and_approvals" in succeeded:
         kpi_grid, charts, sheets = _build_org_visuals(succeeded["office_org_and_approvals"])
@@ -1918,7 +2262,7 @@ def build_enterprise_visual_bundle(
             if sheets
             else []
         )
-        return AnalyticsVisualBundle(kpi_grid=kpi_grid, charts=charts[:2], exports=exports)
+        return _finalize(kpi_grid, charts, exports)
 
     return AnalyticsVisualBundle()
 

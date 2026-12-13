@@ -30,6 +30,10 @@ from app.models.base import new_uuid7
 from app.models.bot import AiBot, AiModelRoute, AiPromptVersion
 from app.models.chat import ChatConversation, ChatMessage, ChatTrace
 from app.schemas.chat import ChatStreamRequest
+from app.services.active_stream_registry import (
+    MAX_CONCURRENT_RUNS_PER_USER,
+    ActiveStreamRegistry,
+)
 from app.services.chat_cancel import ChatCancelService
 from app.services.chat_uploads import load_staged_upload, load_staged_upload_bytes
 from app.services.eq_and_milestones import (
@@ -76,6 +80,8 @@ from app.services.memory.working import WorkingMemoryService
 from app.services.tools.analytics_cards import (
     build_enterprise_visual_bundle,
     build_markdown_fallback_export_card,
+    wants_explicit_chart,
+    wants_export_intent,
 )
 from app.services.tools.document_generator import (
     build_document_generation_directive,
@@ -101,6 +107,22 @@ from app.services.tools.executive_suite import (
     detect_executive_intent,
     fetch_executive_context,
     finalize_executive_turn_output,
+)
+from app.services.tools.finance_audit_suite import (
+    detect_finance_audit_intent,
+    format_finance_audit_snapshot,
+    run_deep_finance_audit,
+)
+from app.services.tools.meeting_suite import (
+    auto_create_pinote_via_office,
+    detect_meeting_schedule_intent,
+    execute_ceo_meeting_schedule,
+)
+from app.services.tools.mobile_app_guide import resolve_mobile_app_guide
+from app.services.tools.pinote_suite import (
+    build_pinote_action_card,
+    detect_pinote_intent,
+    fetch_user_pinotes_snapshot,
 )
 
 logger = get_logger("core_ai.orchestrator")
@@ -866,6 +888,44 @@ async def _resolve_user_attachments(
                     )
                 continue
 
+        # Case 1B: Attached personal Pinote notes from Mobile Pinote Picker or Pinote Editor
+        if kind == "user_pinote":
+            pinote_id = str(item.get("pinote_id") or item.get("id") or "").strip()[:80]
+            p_title = str(item.get("title") or "Ghi chú Pinote").strip()[:180]
+            p_content = str(item.get("content") or "").strip()
+            p_tags = (
+                [str(t).strip()[:40] for t in item.get("tags") or [] if str(t).strip()][:5]
+                if isinstance(item.get("tags"), list)
+                else []
+            )
+            p_sched = item.get("schedule") if isinstance(item.get("schedule"), dict) else None
+            stored_pinote: dict[str, Any] = {
+                "kind": "user_pinote",
+                "pinote_id": pinote_id,
+                "title": p_title,
+                "preview": p_content[:360],
+                "tags": p_tags,
+                "schedule": p_sched,
+            }
+            stored.append(stored_pinote)
+            if remaining_chars > 200:
+                meta_bits: list[str] = []
+                if p_tags:
+                    meta_bits.append(f"Tags: {', '.join(p_tags)}")
+                if p_sched and p_sched.get("startDate"):
+                    sched_str = str(p_sched.get("startDate"))
+                    if p_sched.get("time") and not p_sched.get("allDay"):
+                        sched_str = f"{sched_str} {p_sched.get('time')}"
+                    meta_bits.append(f"Lịch: {sched_str}")
+                meta_suffix = f" | {' · '.join(meta_bits)}" if meta_bits else ""
+                body_excerpt = p_content[: min(10_000, remaining_chars)]
+                remaining_chars -= len(body_excerpt)
+                llm_blocks.append(
+                    f"[Ghi chú Pinote cá nhân người dùng đính kèm: {p_title}{meta_suffix}]\n"
+                    f"{body_excerpt or '(Ghi chú chưa có nội dung chi tiết)'}"
+                )
+            continue
+
         # Case 2: Direct inline client-side text attachment (backward compatible)
         if kind != "user_file":
             stored.append(item)
@@ -1087,12 +1147,14 @@ class ChatOrchestrator:
         redis: Redis | None,
         external_dbs: ExternalDbRegistry | None = None,
         storage_client: ObjectStorageClient | None = None,
+        active_streams: ActiveStreamRegistry | None = None,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
         self._redis = redis
         self._external_dbs = external_dbs
         self._storage_client = storage_client
+        self._active_streams = active_streams
         self._router = ModelRouter(settings, redis=redis)
         self._decision_router = GeminiDecisionService(settings)
         self._thought_localizer = ThoughtLocalizerService(settings)
@@ -1107,6 +1169,16 @@ class ChatOrchestrator:
         principal: Principal,
     ) -> AsyncIterator[str]:
         """Validate access synchronously before returning SSE stream, then stream events."""
+        if (
+            self._active_streams is not None
+            and (await self._active_streams.count_running_for_user(principal.user_id))
+            >= MAX_CONCURRENT_RUNS_PER_USER
+        ):
+            raise ApiError(
+                "Bạn đang có nhiều luồng AI chạy song song cùng lúc. Vui lòng đợi một luồng hoàn tất hoặc dừng bớt rồi thử lại.",
+                status_code=429,
+                code="ERR_AI_CONCURRENT_LIMIT",
+            )
         opts = payload.playground_options
         simulated_role = opts.simulate_role if opts else None
         deep_mode_pref = opts.deep_thinking if opts else "auto"
@@ -1335,6 +1407,7 @@ class ChatOrchestrator:
             response_mode=response_mode,
             decision=decision_result,
             allowed_bot_ids=allowed_bot_ids,
+            prior_history=prior_history,
         )
         if route_reason and route_reason.startswith("explicit_denied:"):
             denied_bot_id = route_reason.split(":", 1)[1]
@@ -1472,38 +1545,78 @@ class ChatOrchestrator:
                 if opts and opts.enable_web_search is not None
                 else bot.enable_web_search
             )
-            # Pure greetings/self-intros/empathy chats don't need web search latency
-            enable_web_search = False if (is_intro_turn or is_empathy_turn) else base_web_search
+            raw_auth_header = request.headers.get("authorization")
+            meeting_intent = (
+                detect_meeting_schedule_intent("")
+                if (is_intro_turn or is_empathy_turn)
+                else detect_meeting_schedule_intent(payload.message, prior_history=prior_history)
+            )
+            pinote_intent = (
+                detect_pinote_intent("")
+                if (is_intro_turn or is_empathy_turn or meeting_intent.wants_schedule)
+                else detect_pinote_intent(payload.message)
+            )
+            mobile_guide = (
+                resolve_mobile_app_guide("", effective_role=effective_role)
+                if (
+                    is_intro_turn
+                    or is_empathy_turn
+                    or meeting_intent.wants_schedule
+                    or pinote_intent.wants_create
+                )
+                else resolve_mobile_app_guide(
+                    payload.message,
+                    effective_role=effective_role,
+                )
+            )
+            finance_audit_intent = (
+                detect_finance_audit_intent("", bot_id=bot_id, effective_role=effective_role)
+                if (
+                    is_intro_turn
+                    or is_empathy_turn
+                    or meeting_intent.wants_schedule
+                    or pinote_intent.wants_create
+                    or mobile_guide.active
+                )
+                else detect_finance_audit_intent(
+                    payload.message,
+                    bot_id=bot_id,
+                    effective_role=effective_role,
+                )
+            )
+            is_direct_office_action = bool(
+                meeting_intent.wants_schedule
+                or (pinote_intent.wants_create and not pinote_intent.wants_read)
+            )
+            is_pure_mobile_guide_turn = bool(
+                mobile_guide.active and not is_direct_office_action
+            )
+
+            # Pure greetings/self-intros/empathy chats, direct Pinote/Meeting actions & Mobile App Guides don't need web search latency
+            enable_web_search = (
+                False
+                if (
+                    is_intro_turn
+                    or is_empathy_turn
+                    or is_direct_office_action
+                    or is_pure_mobile_guide_turn
+                )
+                else base_web_search
+            )
             rag_cfg = dict(prompt_version.rag_config or {})
             temperature = float(rag_cfg.get("temperature", 0.55))
 
             planned_tools = (
                 []
-                if is_intro_turn or is_empathy_turn or self._external_dbs is None
+                if is_intro_turn
+                or is_empathy_turn
+                or is_direct_office_action
+                or is_pure_mobile_guide_turn
+                or self._external_dbs is None
                 else select_enterprise_tools(
                     payload.message,
                     prior_history,
                     decision=decision_result,
-                )
-            )
-            allow_visual_bundle = (not is_empathy_turn) and not (
-                decision_result.used_decision_api
-                and (
-                    decision_result.is_creative_writing
-                    or (
-                        decision_result.needs_visual_charts < 0.35
-                        and not any(
-                            k in payload.message.lower()
-                            for k in (
-                                "biểu đồ",
-                                "chart",
-                                "doanh thu",
-                                "doanh số",
-                                "tồn kho",
-                                "xuất",
-                            )
-                        )
-                    )
                 )
             )
             doc_intent = detect_document_generation_intent(
@@ -1513,6 +1626,53 @@ class ChatOrchestrator:
                 build_document_generation_directive(doc_intent)
                 if doc_intent.requested
                 else ""
+            )
+
+            explicit_chart_ask = wants_explicit_chart(payload.message)
+            explicit_export_ask = wants_export_intent(payload.message)
+            has_dedicated_exec_cards = bool(
+                executive_intent.wants_expense_action
+                or executive_intent.wants_delegation
+                or executive_intent.wants_decision_matrix
+                or pinote_intent.has_any
+                or meeting_intent.wants_schedule
+                or mobile_guide.active
+            )
+            decision_blocks_visuals = bool(
+                decision_result.used_decision_api
+                and (
+                    decision_result.is_creative_writing
+                    or (
+                        decision_result.turn_intent
+                        in {
+                            "greeting_or_intro",
+                            "creative_writing",
+                            "hr_policy_qa",
+                            "market_strategy",
+                            "general_qa",
+                        }
+                        and decision_result.turn_intent_confidence >= 0.65
+                    )
+                    or decision_result.needs_visual_charts < 0.55
+                )
+            )
+            allow_visual_bundle = (
+                not is_intro_turn
+                and not is_empathy_turn
+                and (
+                    explicit_chart_ask
+                    or explicit_export_ask
+                    or (
+                        not has_dedicated_exec_cards
+                        and not doc_intent.requested
+                        and not decision_blocks_visuals
+                    )
+                )
+            )
+            decision_needs_charts_score: float | None = (
+                decision_result.needs_visual_charts
+                if decision_result.used_decision_api
+                else None
             )
 
             # First-message-of-day Birthday / Work Anniversary greeting (deduped 1x/day in Redis)
@@ -1623,6 +1783,9 @@ class ChatOrchestrator:
             export_cards_payload: list[dict[str, Any]] = []
             decision_matrix_payload: dict[str, Any] | None = None
             executive_actions_payload: list[dict[str, Any]] = []
+            pinote_actions_payload: list[dict[str, Any]] = []
+            meeting_actions_payload: list[dict[str, Any]] = []
+            finance_audit_card_payload: dict[str, Any] | None = None
             executive_ctx = ExecutiveContextData()
             db_tools_total_ms = 0
 
@@ -1700,6 +1863,7 @@ class ChatOrchestrator:
                 has_entity_intent = (
                     not is_intro_turn
                     and not is_empathy_turn
+                    and not is_direct_office_action
                     and self._external_dbs is not None
                     and detect_entity_lookup_intent(payload.message).has_any
                 )
@@ -1799,6 +1963,7 @@ class ChatOrchestrator:
                         response_mode=response_mode,
                         has_entity_cards=bool(entity_cards_payload),
                         allow_visuals=allow_visual_bundle,
+                        decision_needs_charts=decision_needs_charts_score,
                     )
                     if visual_bundle.kpi_grid is not None:
                         kpi_grid_payload = visual_bundle.kpi_grid
@@ -1807,12 +1972,243 @@ class ChatOrchestrator:
                     if visual_bundle.exports:
                         export_cards_payload = visual_bundle.exports
 
+                # Stage 1A-Pinote: Strictly private personal Pinote DB read & 1-tap Pinote creation card
+                pinote_directive = ""
+                if pinote_intent.wants_read and self._external_dbs is not None:
+                    yield format_sse_event(
+                        "status",
+                        {
+                            "step": "tool_calling",
+                            "message": "Đang tra cứu ghi chú Pinote cá nhân của bạn...",
+                        },
+                    )
+                    yield format_sse_event(
+                        "tool_call",
+                        {
+                            "tool_name": "office_user_pinotes",
+                            "source_db": "office",
+                            "label": "Pinote · Ghi chú & Lịch nhắc cá nhân",
+                            "status": "running",
+                        },
+                    )
+                    t_pn = time.perf_counter()
+                    try:
+                        pn_data, pn_summary = await fetch_user_pinotes_snapshot(
+                            self._external_dbs,
+                            user_id=principal.user_id,
+                            query=payload.message,
+                        )
+                        pn_exec = EnterpriseToolExecution(
+                            tool_name="office_user_pinotes",
+                            source_db="office",
+                            label="Pinote · Ghi chú & Lịch nhắc cá nhân",
+                            status="success",
+                            latency_ms=int((time.perf_counter() - t_pn) * 1000),
+                            data=pn_data,
+                            summary=pn_summary,
+                        )
+                    except Exception as pn_exc:  # noqa: BLE001
+                        logger.warning("pinote_db_read_failed", error=str(pn_exc)[:180])
+                        pn_exec = EnterpriseToolExecution(
+                            tool_name="office_user_pinotes",
+                            source_db="office",
+                            label="Pinote · Ghi chú & Lịch nhắc cá nhân",
+                            status="error",
+                            latency_ms=int((time.perf_counter() - t_pn) * 1000),
+                            error_message="Không thể đọc dữ liệu Pinote lúc này.",
+                        )
+                    db_tool_results.append(pn_exec)
+                    yield format_sse_event(
+                        "tool_result",
+                        {
+                            "tool_name": pn_exec.tool_name,
+                            "source_db": pn_exec.source_db,
+                            "label": pn_exec.label,
+                            "status": "done" if pn_exec.status == "success" else pn_exec.status,
+                            "latency_ms": pn_exec.latency_ms,
+                            "summary": pn_exec.summary or pn_exec.error_message or "",
+                        },
+                    )
+
+                if pinote_intent.wants_create:
+                    try:
+                        t_pn_create = time.perf_counter()
+                        yield format_sse_event(
+                            "tool_call",
+                            {
+                                "tool_name": "office_pinote_create",
+                                "source_db": "office",
+                                "label": "Pinote · Đang lưu ghi chú cá nhân",
+                                "status": "running",
+                            },
+                        )
+                        pn_card = await build_pinote_action_card(
+                            message=payload.message,
+                            settings=self._settings,
+                        )
+                        pn_card, pn_auto_saved, pn_save_err = await auto_create_pinote_via_office(
+                            pinote_card=pn_card,
+                            settings=self._settings,
+                            auth_header=raw_auth_header,
+                        )
+                        pinote_actions_payload.append(pn_card)
+                        pn_create_ms = int((time.perf_counter() - t_pn_create) * 1000)
+                        yield format_sse_event(
+                            "tool_result",
+                            {
+                                "tool_name": "office_pinote_create",
+                                "source_db": "office",
+                                "label": "Pinote · Lưu ghi chú cá nhân",
+                                "status": "done",
+                                "latency_ms": pn_create_ms,
+                                "summary": (
+                                    f"Đã tự động lưu Pinote «{pn_card['title']}»."
+                                    if pn_auto_saved
+                                    else f"Đã soạn sẵn thẻ Pinote «{pn_card['title']}»."
+                                ),
+                            },
+                        )
+                        sched_note = ""
+                        if isinstance(pn_card.get("schedule"), dict):
+                            s_date = pn_card["schedule"].get("startDate")
+                            s_time = pn_card["schedule"].get("time")
+                            sched_note = f" (kèm lịch nhắc {s_date}" + (f" lúc {s_time}" if s_time else " cả ngày") + ")"
+                        if pn_auto_saved:
+                            pinote_directive = (
+                                "\n\nHƯỚNG DẪN PINOTE ĐÃ TỰ ĐỘNG LƯU (BẮT BUỘC TUÂN THỦ): "
+                                "Hệ thống ĐÃ TỰ ĐỘNG TẠO VÀ LƯU THÀNH CÔNG ghi chú này trực tiếp vào Pinote "
+                                f"của người dùng với tiêu đề «{pn_card['title']}»{sched_note}. "
+                                "Hãy xác nhận ngắn gọn, tự nhiên trong 1–2 câu rằng em đã tạo và lưu xong vào Pinote rồi "
+                                "(người dùng có thể bấm «Mở Pinote» ngay trên thẻ bên dưới để xem hoặc chỉnh sửa). "
+                                "TUYỆT ĐỐI KHÔNG nói rằng em không có quyền tạo/lưu note hay yêu cầu người dùng tự chép tay."
+                            )
+                        else:
+                            err_hint = f" (lưu tự động tạm gián đoạn: {pn_save_err})" if pn_save_err else ""
+                            pinote_directive = (
+                                "\n\nHƯỚNG DẪN THẺ PINOTE 1 CHẠM: Hệ thống đã chuẩn bị sẵn một thẻ tạo ghi chú Pinote "
+                                f"trực tiếp ngay bên dưới câu trả lời của bạn với tiêu đề «{pn_card['title']}»{sched_note}{err_hint}. "
+                                "Hãy xác nhận ngắn gọn, tự nhiên trong 1–2 câu rằng đã soạn sẵn ghi chú Pinote tương ứng "
+                                "và mời người dùng bấm nút «Lưu vào Pinote» (hoặc bấm sửa nhẹ nếu muốn) ở thẻ bên dưới. "
+                                "KHÔNG lặp lại dài dòng toàn bộ nội dung ghi chú hay khung mẫu rườm rà."
+                            )
+                    except Exception as pn_card_exc:  # noqa: BLE001
+                        logger.warning("pinote_card_build_failed", error=str(pn_card_exc)[:180])
+
+                meeting_directive = ""
+                if meeting_intent.wants_schedule:
+                    if bot_id == "prototype-5" and effective_role == "ceo":
+                        try:
+                            t_meet = time.perf_counter()
+                            yield format_sse_event(
+                                "tool_call",
+                                {
+                                    "tool_name": "office_meeting_schedule",
+                                    "source_db": "office",
+                                    "label": "Picare Meetings · Đang tạo lịch cuộc họp",
+                                    "status": "running",
+                                },
+                            )
+                            meet_card, meeting_directive = await execute_ceo_meeting_schedule(
+                                message=payload.message,
+                                settings=self._settings,
+                                auth_header=raw_auth_header,
+                                dbs=self._external_dbs,
+                                prior_history=prior_history,
+                            )
+                            meet_ms = int((time.perf_counter() - t_meet) * 1000)
+                            if meet_card is not None:
+                                meeting_actions_payload.append(meet_card)
+                            yield format_sse_event(
+                                "tool_result",
+                                {
+                                    "tool_name": "office_meeting_schedule",
+                                    "source_db": "office",
+                                    "label": "Picare Meetings · Lên lịch cuộc họp",
+                                    "status": "done",
+                                    "latency_ms": meet_ms,
+                                    "summary": (
+                                        f"Đã tạo cuộc họp {meet_card.get('meeting_code') or ''} «{meet_card.get('title')}»."
+                                        if meet_card and meet_card.get("status") == "created"
+                                        else (
+                                            f"Đã chuẩn bị thẻ cuộc họp «{meet_card.get('title')}»."
+                                            if meet_card
+                                            else "Cần xác nhận thêm thông tin thời gian / thành phần họp."
+                                        )
+                                    ),
+                                },
+                            )
+                        except Exception as meet_exc:  # noqa: BLE001
+                            logger.warning("ceo_meeting_schedule_failed", error=str(meet_exc)[:180])
+                    else:
+                        meeting_directive = (
+                            "\n\nLƯU Ý PHÂN QUYỀN LÊN LỊCH CUỘC HỌP: Tính năng tự động tạo phòng họp và gửi "
+                            "lịch mời cuộc họp công ty qua AI hiện là đặc quyền riêng dành cho CEO trên **Prototype-5**. "
+                            "Hãy thông báo nhẹ nhàng, lịch sự rằng bạn chưa có quyền tự mở phòng họp công ty trực tiếp, "
+                            "và gợi ý người dùng có thể tự tạo trong mục Cuộc họp (Meetings) hoặc nhắn «Note lại...» để bạn "
+                            "lưu nhắc lịch cá nhân vào Pinote giúp."
+                        )
+
+                finance_audit_snapshot_text = ""
+                finance_audit_directive = ""
+                if finance_audit_intent.active and self._external_dbs is not None:
+                    t_fa = time.perf_counter()
+                    yield format_sse_event(
+                        "tool_call",
+                        {
+                            "tool_name": "office_finance_deep_audit",
+                            "source_db": "office",
+                            "label": "Kiểm toán Tài chính & Kế toán · 4 hệ thống",
+                            "status": "running",
+                        },
+                    )
+                    try:
+                        fa_data = await run_deep_finance_audit(
+                            self._external_dbs,
+                            effective_role=effective_role,
+                        )
+                        fa_ms = int((time.perf_counter() - t_fa) * 1000)
+                        fa_card = fa_data.get("audit_card") if isinstance(fa_data, dict) else None
+                        finance_audit_snapshot_text = format_finance_audit_snapshot(fa_data)
+                        if finance_audit_intent.wants_audit_card and isinstance(fa_card, dict):
+                            finance_audit_card_payload = fa_card
+                            finance_audit_directive = (
+                                "\n\nHƯỚNG DẪN BÁO CÁO ĐÁNH GIÁ TÀI CHÍNH KẾ TOÁN CHUYÊN SÂU: "
+                                f"Hệ thống đã tính toán và gắn sẵn Thẻ Chấm điểm Sức khỏe Tài chính "
+                                f"({fa_card['overall_score']}/100 · Hạng {fa_card['grade']} · Tồn quỹ {fa_card['total_cash_formatted']}) "
+                                "ngay bên dưới câu trả lời của bạn. Hãy phân tích sâu sắc, logic chặt chẽ theo chuẩn CFO & kế toán VAS: "
+                                "(1) Kết luận nhanh về sức khỏe tài chính và các rủi ro nóng; "
+                                "(2) Tồn quỹ 3 pháp nhân (PIC, TH, DMC) & thanh khoản; "
+                                "(3) Đối soát Doanh thu ghi nhận (Accrual) vs Tiền thực thu (Cash) trên SFA/OMS & tỷ lệ phí sàn TikTok/Ebiz; "
+                                "(4) Kỷ luật ngân sách 3 lớp, sai lệch vượt trần OPEN & tuổi nợ phải trả AP; "
+                                "(5) 3 hành động ưu tiên cụ thể có gắn mã chứng từ/phòng ban."
+                            )
+                        yield format_sse_event(
+                            "tool_result",
+                            {
+                                "tool_name": "office_finance_deep_audit",
+                                "source_db": "office",
+                                "label": "Kiểm toán Tài chính & Kế toán · 4 hệ thống",
+                                "status": "done",
+                                "latency_ms": fa_ms,
+                                "summary": (
+                                    f"Điểm tài chính {fa_card['overall_score']}/100 ({fa_card['grade']}) · "
+                                    f"Tồn quỹ {fa_card['total_cash_formatted']} · "
+                                    f"{fa_card['open_variance_count']} sai lệch OPEN"
+                                    if isinstance(fa_card, dict)
+                                    else "Đã tổng hợp dữ liệu tài chính kế toán."
+                                ),
+                            },
+                        )
+                    except Exception as fa_exc:  # noqa: BLE001
+                        logger.warning("finance_deep_audit_failed", error=str(fa_exc)[:180])
+
                 # Stage 1B & 1C: Compute query embedding BEFORE opening prep_db (0 DB conns held
                 # during external Google Embedding HTTPS call!), then run fast SQL retrieval!
                 skip_kb_creative = decision_result.is_creative_writing or is_empathy_turn
                 need_kb = (
                     not is_intro_turn
                     and not skip_kb_creative
+                    and not is_direct_office_action
                     and bool(bot_snapshot.enable_rag)
                 )
                 need_memory = bool(bot_snapshot.enable_memory)
@@ -1876,10 +2272,24 @@ class ChatOrchestrator:
                         executive_ctx,
                     )
 
+                mobile_guide_snapshot_text = (
+                    f"<picare_mobile_app_guide>\n{mobile_guide.snapshot_text}\n</picare_mobile_app_guide>"
+                    if mobile_guide.active and mobile_guide.snapshot_text
+                    else ""
+                )
+                mobile_guide_directive = (
+                    mobile_guide.directive_text if mobile_guide.active else ""
+                )
+                app_nav_cards_payload: list[dict[str, Any]] = (
+                    list(mobile_guide.nav_cards) if mobile_guide.active else []
+                )
+
                 snapshot_blocks = [
                     part
                     for part in (
                         format_enterprise_snapshot(db_tool_results),
+                        finance_audit_snapshot_text,
+                        mobile_guide_snapshot_text,
                         entity_result.snapshot_text
                         if (planned_tools or has_entity_intent)
                         and self._external_dbs is not None
@@ -1889,7 +2299,27 @@ class ChatOrchestrator:
                 ]
                 snapshot_block = "\n\n".join(snapshot_blocks)
                 kb_block = format_kb_snapshot(kb_chunks)
-                if snapshot_block or kb_block or memory_block or executive_directive:
+                if (
+                    snapshot_block
+                    or kb_block
+                    or memory_block
+                    or executive_directive
+                    or pinote_directive
+                    or meeting_directive
+                    or finance_audit_directive
+                    or mobile_guide_directive
+                ):
+                    combined_exec_directive = "\n\n".join(
+                        p
+                        for p in (
+                            executive_directive,
+                            finance_audit_directive,
+                            pinote_directive,
+                            meeting_directive,
+                            mobile_guide_directive,
+                        )
+                        if p
+                    )
                     system_instruction = _assemble_system_instruction(
                         bot=bot_snapshot,
                         prompt_version=prompt_snapshot,
@@ -1903,7 +2333,7 @@ class ChatOrchestrator:
                         attached_files_context=attached_files_context,
                         member_memory_context=memory_block,
                         document_directive=document_directive,
-                        executive_directive=executive_directive,
+                        executive_directive=combined_exec_directive,
                         allowed_bot_ids=allowed_bot_ids,
                         rbac_notice_directive=rbac_notice_directive,
                         user_profile_note=user_profile_note,
@@ -2009,11 +2439,12 @@ class ChatOrchestrator:
                         "elapsed_ms": elapsed_ms,
                     }
 
+                detached_mode = self._active_streams is not None
                 pending_task: asyncio.Task[Any] | None = None
                 try:
                     while True:
                         if chunks_seen % 5 == 0 and (
-                            await request.is_disconnected()
+                            (not detached_mode and await request.is_disconnected())
                             or await self._cancel_service.is_cancelled(run_id)
                         ):
                             cancelled = True
@@ -2030,7 +2461,7 @@ class ChatOrchestrator:
                         )
                         if not done_set:
                             if (
-                                await request.is_disconnected()
+                                (not detached_mode and await request.is_disconnected())
                                 or await self._cancel_service.is_cancelled(run_id)
                             ):
                                 cancelled = True
@@ -2300,6 +2731,11 @@ class ChatOrchestrator:
                             "entity_cards",
                             {"items": entity_cards_payload},
                         )
+                    if finance_audit_card_payload is not None:
+                        yield format_sse_event(
+                            "finance_audit",
+                            finance_audit_card_payload,
+                        )
                     if decision_matrix_payload is not None:
                         yield format_sse_event(
                             "decision_matrix",
@@ -2309,6 +2745,21 @@ class ChatOrchestrator:
                         yield format_sse_event(
                             "executive_actions",
                             {"items": executive_actions_payload},
+                        )
+                    if pinote_actions_payload:
+                        yield format_sse_event(
+                            "pinote_actions",
+                            {"items": pinote_actions_payload},
+                        )
+                    if meeting_actions_payload:
+                        yield format_sse_event(
+                            "meeting_actions",
+                            {"items": meeting_actions_payload},
+                        )
+                    if app_nav_cards_payload:
+                        yield format_sse_event(
+                            "app_nav_cards",
+                            {"items": app_nav_cards_payload},
                         )
                     if doc_intent.requested:
                         t_doc = time.perf_counter()
@@ -2495,9 +2946,14 @@ class ChatOrchestrator:
                             assistant_rich_cards.extend(link_cards_payload)
                             assistant_rich_cards.extend(inline_charts_payload)
                             assistant_rich_cards.extend(entity_cards_payload)
+                            if finance_audit_card_payload is not None:
+                                assistant_rich_cards.append(finance_audit_card_payload)
                             if decision_matrix_payload is not None:
                                 assistant_rich_cards.append(decision_matrix_payload)
                             assistant_rich_cards.extend(executive_actions_payload)
+                            assistant_rich_cards.extend(pinote_actions_payload)
+                            assistant_rich_cards.extend(meeting_actions_payload)
+                            assistant_rich_cards.extend(app_nav_cards_payload)
                             assistant_rich_cards.extend(export_cards_payload)
                             assistant_rich_cards.extend(kb_save_prompts_payload)
                             if handoff_card is not None:
@@ -2702,5 +3158,20 @@ class ChatOrchestrator:
                 if bulkhead_acquired:
                     bulkhead.release()
                 await self._cancel_service.cleanup_run(run_id)
+
+        if self._active_streams is not None:
+            detached_sess = self._active_streams.start_detached(
+                run_id=run_id,
+                conversation_id=conv_id,
+                user_id=principal.user_id,
+                bot_id=bot_id,
+                assistant_message_id=assistant_msg_id,
+                source_stream=_event_generator(),
+            )
+            return self._active_streams.subscribe(
+                detached_sess,
+                start_index=0,
+                is_disconnected=request.is_disconnected,
+            )
 
         return _event_generator()
