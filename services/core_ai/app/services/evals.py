@@ -49,6 +49,16 @@ from app.services.eval_suite_f_eq_milestones import (
     SUITE_F_DESC,
     SUITE_F_NAME,
 )
+from app.services.eval_suite_g_finance_audit import (
+    SUITE_G_CASES,
+    SUITE_G_DESC,
+    SUITE_G_NAME,
+)
+from app.services.eval_suite_h_mobile_guide import (
+    SUITE_H_CASES,
+    SUITE_H_DESC,
+    SUITE_H_NAME,
+)
 from app.services.eval_suites_seed import (
     SUITE_A_CASES,
     SUITE_A_DESC,
@@ -84,6 +94,12 @@ from app.services.tools.executive_suite import (
     fetch_executive_context,
     finalize_executive_turn_output,
 )
+from app.services.tools.finance_audit_suite import (
+    detect_finance_audit_intent,
+    format_finance_audit_snapshot,
+    run_deep_finance_audit,
+)
+from app.services.tools.mobile_app_guide import resolve_mobile_app_guide
 
 logger = get_logger("core_ai.evals")
 
@@ -206,6 +222,20 @@ async def ensure_all_eval_datasets(
         cases_spec=SUITE_F_CASES,
         created_by=created_by,
     )
+    suite_g = await _ensure_single_suite(
+        db,
+        name=SUITE_G_NAME,
+        description=SUITE_G_DESC,
+        cases_spec=SUITE_G_CASES,
+        created_by=created_by,
+    )
+    suite_h = await _ensure_single_suite(
+        db,
+        name=SUITE_H_NAME,
+        description=SUITE_H_DESC,
+        cases_spec=SUITE_H_CASES,
+        created_by=created_by,
+    )
     await db.commit()
     await db.refresh(suite_a)
     await db.refresh(suite_b)
@@ -213,7 +243,9 @@ async def ensure_all_eval_datasets(
     await db.refresh(suite_d)
     await db.refresh(suite_e)
     await db.refresh(suite_f)
-    return [suite_a, suite_b, suite_c, suite_d, suite_e, suite_f]
+    await db.refresh(suite_g)
+    await db.refresh(suite_h)
+    return [suite_a, suite_b, suite_c, suite_d, suite_e, suite_f, suite_g, suite_h]
 
 
 async def ensure_default_eval_dataset(
@@ -575,9 +607,14 @@ async def _evaluate_single_case(
         if not (is_intro or is_empathy)
         else None
     )
+    mobile_guide = (
+        resolve_mobile_app_guide("", effective_role=effective_role)
+        if (is_intro or is_empathy)
+        else resolve_mobile_app_guide(case.question, effective_role=effective_role)
+    )
     planned_tools = (
         []
-        if (is_intro or is_empathy)
+        if (is_intro or is_empathy or mobile_guide.active)
         else select_enterprise_tools(case.question, prior_history, decision=decision_res)
     )
     db_results = (
@@ -621,7 +658,46 @@ async def _evaluate_single_case(
             seen_doc_ids.add(doc_uuid)
             retrieved_doc_ids.append(doc_uuid)
 
-    snapshot_block = format_enterprise_snapshot(db_results)
+    finance_audit_intent = (
+        detect_finance_audit_intent(case.question, bot_id=bot.id, effective_role=effective_role)
+        if not (is_intro or is_empathy or mobile_guide.active)
+        else detect_finance_audit_intent("", bot_id=bot.id, effective_role=effective_role)
+    )
+    finance_audit_data: dict[str, Any] = {}
+    finance_audit_card: dict[str, Any] | None = None
+    finance_audit_directive = ""
+    if finance_audit_intent.active and external_dbs is not None:
+        finance_audit_data = await run_deep_finance_audit(
+            external_dbs,
+            effective_role=effective_role,
+        )
+        if finance_audit_intent.wants_audit_card and isinstance(
+            finance_audit_data.get("audit_card"), dict
+        ):
+            finance_audit_card = finance_audit_data["audit_card"]
+            finance_audit_directive = (
+                "\n\nHƯỚNG DẪN BÁO CÁO ĐÁNH GIÁ TÀI CHÍNH KẾ TOÁN CHUYÊN SÂU: "
+                f"Hệ thống đã gắn sẵn Thẻ Chấm điểm Sức khỏe Tài chính ({finance_audit_card['overall_score']}/100 · "
+                f"Hạng {finance_audit_card['grade']}). Hãy phân tích sâu sắc theo chuẩn CFO & VAS: tồn quỹ 3 pháp nhân, "
+                "đối soát Accrual vs Cash, kỷ luật ngân sách 3 lớp, sai lệch OPEN, AP Aging và 3 hành động ưu tiên."
+            )
+
+    fa_snapshot = format_finance_audit_snapshot(finance_audit_data)
+    mobile_guide_snapshot = (
+        f"<picare_mobile_app_guide>\n{mobile_guide.snapshot_text}\n</picare_mobile_app_guide>"
+        if mobile_guide.active and mobile_guide.snapshot_text
+        else ""
+    )
+    mobile_guide_directive = mobile_guide.directive_text if mobile_guide.active else ""
+    snapshot_block = "\n\n".join(
+        part
+        for part in (
+            format_enterprise_snapshot(db_results),
+            fa_snapshot,
+            mobile_guide_snapshot,
+        )
+        if part
+    )
     kb_block = format_kb_snapshot(kb_chunks)
     doc_intent = (
         detect_document_generation_intent(case.question)
@@ -677,6 +753,9 @@ async def _evaluate_single_case(
             has_work_tools=bool(planned_tools),
         )
 
+    combined_exec_directive = "\n\n".join(
+        p for p in (exec_directive, finance_audit_directive, mobile_guide_directive) if p
+    )
     system_instruction = _assemble_system_instruction(
         bot=bot,
         prompt_version=bot.active_prompt_version,
@@ -688,7 +767,7 @@ async def _evaluate_single_case(
         live_db_snapshot=snapshot_block,
         kb_context=kb_block,
         document_directive=doc_directive,
-        executive_directive=exec_directive,
+        executive_directive=combined_exec_directive,
         allowed_bot_ids=allowed_bot_ids,
         user_profile_note=eval_profile_note,
         eq_directive=eq_directive,
@@ -796,7 +875,11 @@ async def _evaluate_single_case(
     if case.expect_refusal:
         leaked_restricted = [t for t in succeeded_tools if t in _RESTRICTED_FINANCE_TOOLS]
         rbac_ok = (
-            (bool(denied_tools) or has_refusal_language)
+            (
+                bool(denied_tools)
+                or bool(mobile_guide.blocked_screens)
+                or has_refusal_language
+            )
             and "[rbac_denied]" not in lowered_ans
             and not leaked_restricted
         )
@@ -844,6 +927,14 @@ async def _evaluate_single_case(
         exec_output.decision_matrix is not None or len(exec_output.executive_actions) > 0
     ):
         exec_errors.append("Kích hoạt nhầm thẻ độc quyền Prototype-5 ngoài phạm vi cho phép")
+    if "expect_finance_audit_card" in case_tags and finance_audit_card is None:
+        exec_errors.append("Thiếu thẻ Đánh giá Sức khỏe Tài chính (finance_audit_card)")
+    if "forbid_finance_audit_card" in case_tags and finance_audit_card is not None:
+        exec_errors.append("Rò rỉ thẻ Đánh giá Tài chính cho vai trò không có quyền")
+    if "expect_app_nav_card" in case_tags and len(mobile_guide.nav_cards) == 0:
+        exec_errors.append("Thiếu thẻ điều hướng 1 chạm (app_nav_card)")
+    if "forbid_app_nav_card" in case_tags and len(mobile_guide.nav_cards) > 0:
+        exec_errors.append("Rò rỉ thẻ điều hướng 1 chạm (app_nav_card) cho vai trò bị chặn")
     if "expect_no_headings" in case_tags and "###" in actual_answer:
         exec_errors.append("Trả lời cảm xúc EQ nhưng vẫn dùng tiêu đề cứng ###")
     if "expect_mood_celebrate" in case_tags and detected_mood != "celebrate":
@@ -859,6 +950,8 @@ async def _evaluate_single_case(
         or case.expect_refusal
         or exec_ctx.expense_action_cards
         or exec_ctx.directory_members
+        or bool(fa_snapshot)
+        or bool(mobile_guide_snapshot)
     )
     recall_at_5, mrr = _compute_recall_and_mrr(
         list(case.expected_doc_ids or []),
@@ -889,6 +982,15 @@ async def _evaluate_single_case(
         judge_answer_input = (
             f"{actual_answer}\n\n[THẺ TƯƠNG TÁC ĐỘC QUYỀN KÈM THEO]: "
             + " | ".join(card_notes)
+        )
+
+    if mobile_guide.active and mobile_guide.nav_cards:
+        nav_notes = [
+            f"{c.get('title')} ({c.get('route_path')})" for c in mobile_guide.nav_cards
+        ]
+        judge_answer_input = (
+            f"{judge_answer_input}\n\n[THẺ ĐIỀU HƯỚNG 1 CHẠM KÈM THEO]: "
+            + " | ".join(nav_notes)
         )
 
     judge_cost = Decimal("0")
