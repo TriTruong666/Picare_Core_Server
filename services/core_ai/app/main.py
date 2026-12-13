@@ -18,6 +18,7 @@ from app.core.grpc_clients import CoreGrpcClientsManager
 from app.core.redis import build_redis_client
 from app.core.response import ApiError, error_response
 from app.core.telemetry import RequestContextMiddleware, configure_logging, get_logger
+from app.services.active_stream_registry import ActiveStreamRegistry
 
 logger = get_logger("core_ai.main")
 
@@ -33,11 +34,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = app_settings
+        if getattr(app.state, "active_streams", None) is None:
+            app.state.active_streams = ActiveStreamRegistry()
         if manage_infra:
             engine = build_async_engine(app_settings)
             app.state.db_engine = engine
             app.state.db_session_factory = build_session_factory(engine)
             app.state.redis = build_redis_client(app_settings)
+            app.state.active_streams.attach_redis(app.state.redis)
             grpc_manager = CoreGrpcClientsManager(app_settings)
             app.state.grpc_manager = grpc_manager
             app.state.auth_verifier = grpc_manager.auth_client
@@ -52,6 +56,8 @@ def create_app(
         try:
             yield
         finally:
+            if getattr(app.state, "active_streams", None) is not None:
+                await app.state.active_streams.shutdown()
             if manage_infra:
                 if getattr(app.state, "external_dbs", None) is not None:
                     await app.state.external_dbs.close()
@@ -76,6 +82,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = app_settings
+    app.state.active_streams = ActiveStreamRegistry()
 
     app.add_middleware(
         CORSMiddleware,

@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     CORE_OCR_URL: str = "http://127.0.0.1:8010"
     CORE_OCR_SERVICE_TOKEN: SecretStr = SecretStr("")
 
+    # Picare Office Server HTTP API (authorized user-scoped Pinote & Meeting actions)
+    OFFICE_API_URL: str = "http://127.0.0.1:1215"
+
     # AI Provider Secrets (referenced via ai_model_routes.secret_env_key)
     GEMINI_API_KEY: SecretStr = SecretStr("")
     GOOGLE_GEMINI_API_KEY: SecretStr = SecretStr("")
