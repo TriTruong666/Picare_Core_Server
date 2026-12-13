@@ -25,6 +25,7 @@ const {
   verifyForgotPasswordSchema,
   resendForgotPasswordCodeSchema,
   resetPasswordSchema,
+  deleteAccountSchema,
 } = require("../schemas/auth.schema");
 
 /**
@@ -359,6 +360,14 @@ router.get(
   protect,
   securityLogsQuerySchema,
   SecurityController.listSecurityLogs,
+);
+
+// ===== Self-Service Account Deletion (App Store Guideline 5.1.1(v)) =====
+router.post(
+  "/delete-account",
+  protect,
+  deleteAccountSchema,
+  AuthController.deleteAccount,
 );
 
 module.exports = router;

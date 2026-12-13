@@ -1,5 +1,7 @@
 const { validationResult } = require("express-validator");
 const ChatService = require("../services/chat.service");
+const ChatSafetyService = require("../services/chat_safety.service");
+const { resolveDbConversationId } = require("../common/chat_constants");
 const ResponseHandler = require("../common/response.handler");
 const { BadRequestException } = require("../common/exceptions/BaseException");
 const { ConversationDTO, MessageDTO } = require("../schemas/chat.schema");
@@ -848,6 +850,84 @@ class ChatController {
         res,
         preview,
         "Lấy thông tin liên kết thành công",
+      );
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  // ===========================
+  // USER BLOCK & SAFETY REPORTS
+  // ===========================
+
+  static async listBlockedUsers(req, res, next) {
+    try {
+      const data = await ChatSafetyService.listBlockedUsers(req.user.userId);
+      return ResponseHandler.success(
+        res,
+        data,
+        "Lấy danh sách tài khoản đã chặn thành công",
+      );
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async blockUser(req, res, next) {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) {
+        throw new BadRequestException("Lỗi validation", errors.array());
+      }
+      const data = await ChatSafetyService.blockUser(
+        req.user.userId,
+        req.body.blockedUserId,
+        req.body.reason,
+      );
+      return ResponseHandler.success(res, data, "Đã chặn người dùng");
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async unblockUser(req, res, next) {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) {
+        throw new BadRequestException("Lỗi validation", errors.array());
+      }
+      const data = await ChatSafetyService.unblockUser(
+        req.user.userId,
+        req.params.blockedUserId,
+      );
+      return ResponseHandler.success(res, data, "Đã bỏ chặn người dùng");
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async createSafetyReport(req, res, next) {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) {
+        throw new BadRequestException("Lỗi validation", errors.array());
+      }
+      const resolvedConversationId = req.body.conversationId
+        ? resolveDbConversationId(req.body.conversationId)
+        : null;
+      const data = await ChatSafetyService.createReport({
+        reporterUserId: req.user.userId,
+        targetType: req.body.targetType,
+        targetId: req.body.targetId,
+        targetUserId: req.body.targetUserId || null,
+        conversationId: resolvedConversationId,
+        reasonCode: req.body.reasonCode,
+        detail: req.body.detail || null,
+      });
+      return ResponseHandler.created(
+        res,
+        data,
+        "Đã tiếp nhận báo cáo vi phạm. Bộ phận quản trị sẽ xử lý trong vòng 24 giờ.",
       );
     } catch (error) {
       next(error);
