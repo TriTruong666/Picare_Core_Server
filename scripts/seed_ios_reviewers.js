@@ -3,6 +3,7 @@
 require("dotenv").config();
 
 const sequelize = require("../src/config/postgres.config");
+require("../src/models");
 const User = require("../src/models/user.model");
 const Role = require("../src/models/role.model");
 const UserTwoFactor = require("../src/models/user_two_factor.model");
