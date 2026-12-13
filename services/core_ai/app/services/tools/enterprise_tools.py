@@ -1449,29 +1449,107 @@ async def _run_office_revenue_and_budgets(dbs: ExternalDbRegistry) -> tuple[dict
         ORDER BY total_amount_vnd DESC NULLS LAST
         """,
     )
+    cash_task = dbs.query_rows(
+        "office",
+        """
+        WITH latest AS (SELECT MAX(snapshot_date) AS max_date FROM analytics_cash_snapshots)
+        SELECT c.snapshot_date, c.company_id, c.account_label,
+               ROUND(COALESCE(c.cash_balance, 0)::numeric, 0) AS cash_balance_vnd
+        FROM analytics_cash_snapshots c
+        JOIN latest l ON c.snapshot_date = l.max_date
+        ORDER BY c.cash_balance DESC
+        """,
+    )
+    envelopes_task = dbs.query_rows(
+        "office",
+        """
+        SELECT e.envelope_code, e.title, e.company_id, e.status,
+               COALESCE(d.department_name, '') AS department_name,
+               ROUND(COALESCE(e.approved_cap, 0)::numeric, 0) AS approved_cap_vnd,
+               ROUND(COALESCE(e.committed_amount, 0)::numeric, 0) AS committed_vnd,
+               ROUND(COALESCE(e.actual_amount, 0)::numeric, 0) AS actual_vnd
+        FROM budget_envelopes e
+        LEFT JOIN departments d ON d.department_id = e.department_id
+        WHERE e.deleted_at IS NULL
+        ORDER BY (COALESCE(e.actual_amount, 0) + COALESCE(e.committed_amount, 0)) DESC, e.approved_cap DESC
+        LIMIT 12
+        """,
+    )
+    variances_task = dbs.query_rows(
+        "office",
+        """
+        SELECT variance_type, severity, department_name_snapshot AS department,
+               ref_code, resolution_status,
+               ROUND(COALESCE(approved_cap_at_event, 0)::numeric, 0) AS cap_at_event_vnd,
+               ROUND(COALESCE(requested_amount, 0)::numeric, 0) AS requested_vnd,
+               ROUND(COALESCE(variance_amount, 0)::numeric, 0) AS variance_vnd
+        FROM budget_forecast_variance_logs
+        ORDER BY created_at DESC
+        LIMIT 10
+        """,
+    )
+    expense_items_task = dbs.query_rows(
+        "office",
+        """
+        SELECT COALESCE(a.approval_code, '') AS approval_code,
+               e.company_id,
+               COALESCE(d.department_name, '') AS department_name,
+               e.purpose,
+               ROUND(COALESCE(e.total_amount, 0)::numeric, 0) AS total_amount_vnd,
+               e.status,
+               COALESCE(e.is_unplanned, false) AS is_unplanned,
+               COALESCE(e.budget_status, '') AS budget_status,
+               ROUND(COALESCE(e.over_budget_amount, 0)::numeric, 0) AS over_budget_vnd,
+               e.payment_due_date
+        FROM expense_requests e
+        LEFT JOIN approvals a ON a.approval_id = e.approval_id
+        LEFT JOIN departments d ON d.department_id = e.department_id
+        ORDER BY e.created_at DESC
+        LIMIT 15
+        """,
+    )
 
-    by_source, monthly, sfa_facts_monthly, budgets, expenses = await asyncio.gather(
+    (
+        by_source,
+        monthly,
+        sfa_facts_monthly,
+        budgets,
+        expenses,
+        cash_snapshots,
+        envelopes,
+        variances,
+        expense_items,
+    ) = await asyncio.gather(
         rev_by_source_task,
         rev_monthly_task,
         sfa_facts_monthly_task,
         budgets_task,
         expenses_task,
+        cash_task,
+        envelopes_task,
+        variances_task,
+        expense_items_task,
     )
     payload = {
         "database": "picare_office_db_local (Office)",
         "metric_note": (
             "Trong analytics_daily_revenue_facts với source_system='SFA', cột revenue_amount là "
             "DOANH THU THUẦN GHI NHẬN (recognized_revenue - returned_amount theo booking_date), "
-            "đồng bộ 100% với bảng analytics_sfa_daily_facts và SFA sale_tracking."
+            "đồng bộ 100% với bảng analytics_sfa_daily_facts và SFA sale_tracking. "
+            "Tồn quỹ tiền mặt nằm trong `cash_snapshots` tách rõ theo 3 pháp nhân PIC, TH, DMC."
         ),
+        "cash_snapshots": cash_snapshots,
         "revenue_summary_by_source": by_source,
         "monthly_revenue_facts": monthly,
         "sfa_daily_facts_monthly": sfa_facts_monthly,
         "budget_plans": budgets,
+        "budget_envelopes": envelopes,
+        "budget_variance_logs": variances,
         "expense_requests_by_status": expenses,
+        "expense_requests_detail": expense_items,
     }
     summary = (
-        f"{len(sfa_facts_monthly)} tháng đối soát SFA & {len(budgets)} kế hoạch ngân sách từ Office"
+        f"{len(cash_snapshots)} quỹ tiền mặt, {len(sfa_facts_monthly)} tháng đối soát SFA & {len(budgets)} kế hoạch ngân sách từ Office"
     )
     return payload, summary
 
