@@ -658,9 +658,26 @@ class PushNotificationService {
       const cleanIds = [...new Set(targetUserIds.map(String).filter(Boolean))];
       if (!meetingId || cleanIds.length === 0) return;
 
+      const UserSettingsService = require("./user_settings.service");
+      const settingsMap =
+        await UserSettingsService.getEffectiveSettingsBatch(cleanIds);
+      const now = new Date();
+      const soundByUser = new Map();
+      const allowedIds = [];
+      for (const uid of cleanIds) {
+        const notif = settingsMap.get(uid)?.notificationPreferences;
+        if (notif?.pushEnabled === false) continue;
+        if (!isDirectInvite && isWithinQuietHours(notif?.quietHours, now)) {
+          continue;
+        }
+        soundByUser.set(uid, notif?.soundEnabled !== false);
+        allowedIds.push(uid);
+      }
+      if (allowedIds.length === 0) return;
+
       const tokens = await UserPushToken.findAll({
         where: {
-          userId: { [Op.in]: cleanIds },
+          userId: { [Op.in]: allowedIds },
           isActive: true,
           tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
         },
@@ -701,17 +718,24 @@ class PushNotificationService {
         }
 
         if (row.tokenType === "expo") {
+          const playSound = soundByUser.get(String(row.userId)) !== false;
           expoMessages.push({
             tokenId: row.id,
             payload: {
               to: row.token,
               title: pushTitle,
               body: pushBody,
-              sound:
-                row.platform === "ios"
-                  ? "chat_notification_sound_mobile.wav"
-                  : "default",
-              channelId: "picare_meeting_invites_v1",
+              ...(playSound
+                ? {
+                    sound:
+                      row.platform === "ios"
+                        ? "chat_notification_sound_mobile.wav"
+                        : "default",
+                  }
+                : {}),
+              channelId: playSound
+                ? "picare_meeting_invites_v1"
+                : "picare_chat_silent_v2",
               categoryId: "PICARE_MEETING_INVITE",
               priority: "high",
               interruptionLevel: "time-sensitive",
@@ -758,9 +782,24 @@ class PushNotificationService {
       const cleanIds = [...new Set(targetUserIds.map(String).filter(Boolean))];
       if (!meetingId || cleanIds.length === 0) return;
 
+      const UserSettingsService = require("./user_settings.service");
+      const settingsMap =
+        await UserSettingsService.getEffectiveSettingsBatch(cleanIds);
+      const now = new Date();
+      const soundByUser = new Map();
+      const allowedIds = [];
+      for (const uid of cleanIds) {
+        const notif = settingsMap.get(uid)?.notificationPreferences;
+        if (notif?.pushEnabled === false) continue;
+        if (isWithinQuietHours(notif?.quietHours, now)) continue;
+        soundByUser.set(uid, notif?.soundEnabled !== false);
+        allowedIds.push(uid);
+      }
+      if (allowedIds.length === 0) return;
+
       const tokens = await UserPushToken.findAll({
         where: {
-          userId: { [Op.in]: cleanIds },
+          userId: { [Op.in]: allowedIds },
           isActive: true,
           tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
         },
@@ -797,6 +836,7 @@ class PushNotificationService {
         }
 
         if (row.tokenType === "expo") {
+          const playSound = soundByUser.get(String(row.userId)) !== false;
           expoMessages.push({
             tokenId: row.id,
             payload: {
@@ -806,11 +846,17 @@ class PushNotificationService {
                 ? { subtitle: [meetingCode, timeRange].filter(Boolean).join(" · ") }
                 : {}),
               body: pushBody,
-              sound:
-                row.platform === "ios"
-                  ? "chat_notification_sound_mobile.wav"
-                  : "default",
-              channelId: "picare_meeting_invites_v1",
+              ...(playSound
+                ? {
+                    sound:
+                      row.platform === "ios"
+                        ? "chat_notification_sound_mobile.wav"
+                        : "default",
+                  }
+                : {}),
+              channelId: playSound
+                ? "picare_meeting_invites_v1"
+                : "picare_chat_silent_v2",
               priority: "high",
               interruptionLevel: "time-sensitive",
               mutableContent: true,
@@ -835,6 +881,169 @@ class PushNotificationService {
       }
     } catch (error) {
       console.error("[MEETING_REMINDER_PUSH_ERROR]:", error?.message || error);
+    }
+  }
+
+  /**
+   * Unified Remote OS Push dispatcher for Picare Office domains:
+   * - Tasks & Projects (`task`)
+   * - Calendar & Company Events (`calendar`)
+   * - Leave Requests (`leave` / `approval` with `LEAVE_REQUEST_*`)
+   * - HR, Recruitment & Interns (`intern`, `hr`, `recruitment`)
+   * - Selective Finance Approvals (`approval`: new request for accountant + ready signer turn + ready for treasurer)
+   *
+   * Automatically respects:
+   * - `notificationPreferences.pushEnabled`, `quietHours`, `soundEnabled`, `showMessagePreview`
+   * - Active foreground Socket.IO suppression (skips OS push on platforms currently in foreground
+   *   so Picare's Dynamic Island / Obsidian banner owns in-app alerts with zero duplicate banners).
+   */
+  static async sendOfficeNotificationPush({
+    targetUserIds = [],
+    domain = "system",
+    eventType = "SYSTEM",
+    notificationId = "",
+    title = "Picare Office",
+    subtitle = null,
+    body = "",
+    threadId = "",
+    priority = "normal",
+    entityId = "",
+    entityCode = "",
+    mobileRoute = "",
+    avatarUrl = null,
+    extraData = {},
+  }) {
+    try {
+      const cleanIds = [...new Set((targetUserIds || []).map(String).filter(Boolean))];
+      if (cleanIds.length === 0) return { sent: 0 };
+
+      const UserSettingsService = require("./user_settings.service");
+      const settingsMap =
+        await UserSettingsService.getEffectiveSettingsBatch(cleanIds);
+      const now = new Date();
+      const decisionByUser = new Map();
+      const allowedIds = [];
+      const isUrgent = priority === "urgent";
+
+      for (const uid of cleanIds) {
+        const notif = settingsMap.get(uid)?.notificationPreferences;
+        if (notif?.pushEnabled === false) continue;
+        if (!isUrgent && isWithinQuietHours(notif?.quietHours, now)) continue;
+        decisionByUser.set(uid, {
+          soundEnabled: notif?.soundEnabled !== false,
+          hidePreview: notif?.showMessagePreview === false,
+        });
+        allowedIds.push(uid);
+      }
+
+      if (allowedIds.length === 0) return { sent: 0 };
+
+      const tokens = await UserPushToken.findAll({
+        where: {
+          userId: { [Op.in]: allowedIds },
+          isActive: true,
+          tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
+        },
+        attributes: ["id", "userId", "platform", "tokenType", "token"],
+      });
+      if (tokens.length === 0) return { sent: 0 };
+
+      let socketService = null;
+      try {
+        socketService = require("./socket.service");
+      } catch {
+        socketService = null;
+      }
+
+      const safeDomain = String(domain || "system").trim().toLowerCase();
+      const safeEventType = String(eventType || "SYSTEM").trim();
+      const safeTitle = String(title || "Picare Office").trim().slice(0, 120);
+      const safeSubtitle = subtitle ? String(subtitle).trim().slice(0, 120) : null;
+      const formattedBody = formatNotificationBody(body || safeTitle);
+      const resolvedThreadId =
+        String(threadId || "").trim() ||
+        (entityId ? `picare:${safeDomain}:${entityId}` : `picare:${safeDomain}`);
+
+      const stringExtraData = {};
+      if (extraData && typeof extraData === "object") {
+        for (const [k, v] of Object.entries(extraData)) {
+          if (v !== undefined && v !== null && String(v).trim() !== "") {
+            stringExtraData[k] = String(v);
+          }
+        }
+      }
+
+      const expoMessages = [];
+      for (const row of tokens) {
+        if (
+          socketService &&
+          typeof socketService.getForegroundMobilePlatforms === "function"
+        ) {
+          const activePlatforms = socketService.getForegroundMobilePlatforms(
+            row.userId,
+          );
+          if (activePlatforms.has(row.platform)) {
+            continue;
+          }
+        }
+
+        const userDecision = decisionByUser.get(String(row.userId)) || {
+          soundEnabled: true,
+          hidePreview: false,
+        };
+        const resolvedBody = userDecision.hidePreview
+          ? "Bạn có thông báo mới trên Picare Office"
+          : formattedBody;
+
+        if (row.tokenType === "expo") {
+          expoMessages.push({
+            tokenId: row.id,
+            payload: {
+              to: row.token,
+              title: safeTitle,
+              ...(safeSubtitle ? { subtitle: safeSubtitle } : {}),
+              body: resolvedBody,
+              ...(userDecision.soundEnabled
+                ? {
+                    sound:
+                      row.platform === "ios"
+                        ? "chat_notification_sound_mobile.wav"
+                        : "default",
+                  }
+                : {}),
+              channelId: !userDecision.soundEnabled
+                ? "picare_chat_silent_v2"
+                : isUrgent
+                  ? "picare_meeting_invites_v1"
+                  : "picare_general_v2",
+              priority: isUrgent || priority === "high" ? "high" : "default",
+              interruptionLevel: isUrgent ? "time-sensitive" : "active",
+              mutableContent: true,
+              data: {
+                ...stringExtraData,
+                domain: safeDomain,
+                type: safeEventType,
+                eventType: safeEventType,
+                notificationId: String(notificationId || ""),
+                entityId: String(entityId || ""),
+                entityCode: String(entityCode || ""),
+                mobileRoute: String(mobileRoute || ""),
+                threadId: resolvedThreadId,
+                priority: String(priority || "normal"),
+                ...(avatarUrl ? { avatarUrl: String(avatarUrl) } : {}),
+              },
+            },
+          });
+        }
+      }
+
+      if (expoMessages.length > 0) {
+        await this.sendExpoPushBatch(expoMessages);
+      }
+      return { sent: expoMessages.length };
+    } catch (error) {
+      console.error("[OFFICE_PUSH_DISPATCH_ERROR]:", error?.message || error);
+      return { sent: 0 };
     }
   }
 
