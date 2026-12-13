@@ -13,6 +13,7 @@ const User = require("../models/user.model");
 const S3Asset = require("../models/s3_asset.model");
 const socketService = require("./socket.service");
 const chatSecurity = require("./chat_security.service");
+const ChatSafetyService = require("./chat_safety.service");
 const bcrypt = require("bcrypt");
 const ssePublisher = require("./sse_publisher.service");
 const chatCryptoService = require("./chat_crypto.service");
@@ -2962,6 +2963,29 @@ class ChatService {
     await this._assertInternChatAccessAllowed(conversationId, conversation, senderId);
     if (!membership) {
       throw new ForbiddenException(ErrorCodes.CHAT_NOT_CONVERSATION_MEMBER);
+    }
+
+    if (
+      conversation.type === "private" &&
+      conversation.contextType !== "personal_space"
+    ) {
+      const otherMember = await ConversationMember.findOne({
+        where: {
+          conversationId,
+          userId: { [Op.ne]: senderId },
+          leftAt: null,
+        },
+        attributes: ["userId"],
+      });
+      if (otherMember?.userId) {
+        const blockState = await ChatSafetyService.isBlockedBetween(
+          senderId,
+          otherMember.userId,
+        );
+        if (blockState.blocked) {
+          throw new ForbiddenException(ErrorCodes.CHAT_USER_BLOCKED);
+        }
+      }
     }
 
     const {

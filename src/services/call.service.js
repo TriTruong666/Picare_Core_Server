@@ -11,6 +11,7 @@ const CallSession = require("../models/call_session.model");
 const socketService = require("./socket.service");
 const LiveKitTokenService = require("./livekit_token.service");
 const PushNotificationService = require("./push_notification.service");
+const ChatSafetyService = require("./chat_safety.service");
 const ErrorCodes = require("../common/exceptions/error_codes");
 const {
   PERSONAL_SPACE_CONTEXT_TYPE,
@@ -642,6 +643,17 @@ class CallService {
       await this._loadConversationParticipants(conversationId, initiatorId);
 
     const scope = conversation.type === "group" ? "group" : "private";
+    const callees = members.filter((m) => m.userId !== initiatorId);
+
+    if (scope === "private" && callees.length === 1) {
+      const blockState = await ChatSafetyService.isBlockedBetween(
+        initiatorId,
+        callees[0].userId,
+      );
+      if (blockState.blocked) {
+        throw new ForbiddenException(ErrorCodes.CHAT_USER_BLOCKED);
+      }
+    }
 
     const avatarOverrides =
       participantAvatars && typeof participantAvatars === "object"
@@ -651,7 +663,6 @@ class CallService {
     const callId = crypto.randomUUID();
     const roomName = `picare_call_${callId.replace(/-/g, "")}`;
     const nowIso = new Date().toISOString();
-    const callees = members.filter((m) => m.userId !== initiatorId);
 
     const participants = {};
     for (const m of members) {
