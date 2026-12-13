@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import uuid
 from datetime import UTC, datetime
@@ -9,7 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import Principal, get_current_principal, require_playground_admin
@@ -25,10 +26,19 @@ from app.schemas.chat import (
     ConversationPatchRequest,
     ConversationSummaryResponse,
     ExecutiveActionExecuteRequest,
+    LibraryItemResponse,
+    MeetingActionStatusPatchRequest,
     MessageFeedbackRequest,
+    PinoteActionStatusPatchRequest,
+    PinoteAssistRequest,
 )
+from app.services.active_stream_registry import ActiveStreamRegistry
 from app.services.chat_cancel import ChatCancelService
-from app.services.chat_uploads import stage_chat_upload
+from app.services.chat_uploads import (
+    load_staged_upload,
+    load_staged_upload_bytes,
+    stage_chat_upload,
+)
 from app.services.export_builder import (
     build_csv_bytes,
     build_docx_bytes,
@@ -36,8 +46,15 @@ from app.services.export_builder import (
     build_pdf_bytes,
     build_xlsx_bytes,
 )
+from app.services.knowledge_ingestion import load_binary_object
+from app.services.llm.speech_transcriber import SpeechTranscriberService
 from app.services.memory.working import WorkingMemoryService
 from app.services.orchestrator import ChatOrchestrator
+from app.services.tools.pinote_suite import (
+    normalize_pinote_schedule,
+    run_pinote_editor_assist,
+    stream_pinote_editor_assist,
+)
 
 router = APIRouter(tags=["Chat & Conversations"])
 
@@ -81,6 +98,7 @@ async def stream_chat(
         redis=getattr(request.app.state, "redis", None),
         external_dbs=getattr(request.app.state, "external_dbs", None),
         storage_client=getattr(request.app.state, "storage_client", None),
+        active_streams=getattr(request.app.state, "active_streams", None),
     )
     event_stream = await orchestrator.prepare_and_stream(
         request=request,
@@ -132,6 +150,295 @@ async def upload_chat_attachment(
     return success_response(data=staged)
 
 
+@router.post(
+    "/chat/transcribe",
+    summary="Chuyển giọng nói thành văn bản tiếng Việt (in-memory, không lưu file ghi âm)",
+    dependencies=[Depends(enforce_chat_rate_limit)],
+)
+async def transcribe_chat_audio(
+    request: Request,
+    file: UploadFile = File(...),
+    principal: Principal = Depends(get_current_principal),
+):
+    _ = principal  # authenticated principal enforced by dependency
+    raw_bytes = await file.read()
+    service = SpeechTranscriberService(request.app.state.settings)
+    result = await service.transcribe(
+        audio_bytes=raw_bytes,
+        content_type=file.content_type,
+        filename=file.filename,
+    )
+    return success_response(
+        data={
+            "text": result.text,
+            "model": result.model,
+            "latency_ms": result.latency_ms,
+        }
+    )
+
+
+@router.post(
+    "/chat/pinote-assist",
+    summary="Trợ lý AI biên tập nhanh trong Pinote (tóm tắt, trích đầu việc & lịch nhắc)",
+    dependencies=[Depends(enforce_chat_rate_limit)],
+)
+async def pinote_editor_assist(
+    payload: PinoteAssistRequest,
+    request: Request,
+    principal: Principal = Depends(get_current_principal),
+):
+    _ = principal
+    data = await run_pinote_editor_assist(
+        mode=payload.mode,
+        title=payload.title,
+        content=payload.content,
+        existing_tags=payload.existing_tags,
+        settings=request.app.state.settings,
+    )
+    return success_response(data=data)
+
+
+@router.post(
+    "/chat/pinote-assist/stream",
+    summary="Trợ lý AI biên tập Pinote dạng SSE streaming (hiển thị tiến trình & suy nghĩ trực tiếp)",
+    dependencies=[Depends(enforce_chat_rate_limit)],
+)
+async def pinote_editor_assist_stream(
+    payload: PinoteAssistRequest,
+    request: Request,
+    principal: Principal = Depends(get_current_principal),
+):
+    _ = principal
+    if not payload.title.strip() and not payload.content.strip():
+        raise ApiError(
+            "Vui lòng nhập nội dung ghi chú trước khi dùng trợ lý AI.",
+            status_code=400,
+            code="ERR_AI_BAD_REQUEST",
+        )
+
+    async def event_stream():
+        async for event_name, data in stream_pinote_editor_assist(
+            mode=payload.mode,
+            title=payload.title,
+            content=payload.content,
+            existing_tags=payload.existing_tags,
+            settings=request.app.state.settings,
+        ):
+            if await request.is_disconnected():
+                break
+            yield f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+@router.patch(
+    "/messages/{message_id}/pinote-actions/{action_id}",
+    summary="Đồng bộ trạng thái đã lưu của Thẻ Pinote 1 chạm trên tin nhắn AI",
+)
+async def mark_pinote_action_status(
+    message_id: uuid.UUID,
+    action_id: str,
+    payload: PinoteActionStatusPatchRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    msg = await db.get(ChatMessage, message_id)
+    if msg is None:
+        raise ApiError("Không tìm thấy tin nhắn.", status_code=404, code="ERR_AI_NOT_FOUND")
+    await _get_owned_conversation(db, msg.conversation_id, principal)
+
+    attachments = list(msg.attachments or [])
+    target_idx: int | None = None
+    target_card: dict[str, object] | None = None
+    for idx, item in enumerate(attachments):
+        if (
+            isinstance(item, dict)
+            and item.get("kind") == "pinote_action"
+            and str(item.get("action_id") or "") == action_id
+        ):
+            target_idx = idx
+            target_card = dict(item)
+            break
+
+    if target_idx is None or target_card is None:
+        raise ApiError("Không tìm thấy thẻ Pinote tương ứng.", status_code=404, code="ERR_AI_NOT_FOUND")
+
+    target_card["status"] = payload.status
+    if payload.saved_note_id:
+        target_card["saved_note_id"] = payload.saved_note_id.strip()
+    if payload.title is not None:
+        target_card["title"] = payload.title.strip()
+    if payload.content is not None:
+        target_card["content"] = payload.content.strip()
+    if payload.schedule is not None:
+        target_card["schedule"] = normalize_pinote_schedule(payload.schedule)
+    target_card["updated_at"] = datetime.now(UTC).isoformat()
+
+    attachments[target_idx] = target_card
+    msg.attachments = attachments
+    await db.commit()
+    return success_response(data={"action": target_card})
+
+
+@router.patch(
+    "/messages/{message_id}/meeting-actions/{action_id}",
+    summary="Đồng bộ trạng thái đã tạo của Thẻ Lên lịch Cuộc họp trên tin nhắn AI",
+)
+async def mark_meeting_action_status(
+    message_id: uuid.UUID,
+    action_id: str,
+    payload: MeetingActionStatusPatchRequest,
+    principal: Principal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    msg = await db.get(ChatMessage, message_id)
+    if msg is None:
+        raise ApiError("Không tìm thấy tin nhắn.", status_code=404, code="ERR_AI_NOT_FOUND")
+    await _get_owned_conversation(db, msg.conversation_id, principal)
+
+    attachments = list(msg.attachments or [])
+    target_idx: int | None = None
+    target_card: dict[str, object] | None = None
+    for idx, item in enumerate(attachments):
+        if (
+            isinstance(item, dict)
+            and item.get("kind") == "meeting_action"
+            and str(item.get("action_id") or "") == action_id
+        ):
+            target_idx = idx
+            target_card = dict(item)
+            break
+
+    if target_idx is None or target_card is None:
+        raise ApiError(
+            "Không tìm thấy thẻ cuộc họp tương ứng.",
+            status_code=404,
+            code="ERR_AI_NOT_FOUND",
+        )
+
+    target_card["status"] = payload.status
+    if payload.meeting_id:
+        target_card["meeting_id"] = payload.meeting_id.strip()
+    if payload.meeting_code is not None:
+        target_card["meeting_code"] = payload.meeting_code.strip()
+    if payload.title is not None:
+        target_card["title"] = payload.title.strip()
+    if payload.time_label is not None:
+        target_card["time_label"] = payload.time_label.strip()
+    if payload.invited_count is not None:
+        target_card["invited_count"] = int(payload.invited_count)
+    if payload.meeting_status is not None:
+        target_card["meeting_status"] = payload.meeting_status.strip()
+    target_card["updated_at"] = datetime.now(UTC).isoformat()
+
+    attachments[target_idx] = target_card
+    msg.attachments = attachments
+    await db.commit()
+    return success_response(data={"action": target_card})
+
+
+@router.get(
+    "/chat/attachments/{upload_id}",
+    summary="Tải hoặc xem lại ảnh / tệp người dùng đã đính kèm trong hội thoại",
+)
+async def download_chat_attachment(
+    upload_id: str,
+    request: Request,
+    inline: bool = Query(default=True),
+    principal: Principal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    clean_id = upload_id.strip()
+    if not clean_id:
+        raise ApiError("Mã tệp đính kèm không hợp lệ.", status_code=400, code="ERR_AI_BAD_REQUEST")
+
+    settings = request.app.state.settings
+    redis: Redis | None = getattr(request.app.state, "redis", None)
+    storage_client = getattr(request.app.state, "storage_client", None)
+
+    staged = await load_staged_upload(
+        upload_id=clean_id,
+        user_id=principal.user_id,
+        is_admin=principal.is_playground_admin,
+        settings=settings,
+        redis=redis,
+    )
+
+    file_name = "attachment.bin"
+    mime_type = "application/octet-stream"
+    raw_bytes: bytes | None = None
+
+    if staged is not None:
+        file_name = str(staged.get("name") or file_name)
+        mime_type = str(staged.get("mime_type") or mime_type)
+        raw_bytes = await load_staged_upload_bytes(
+            meta=staged,
+            settings=settings,
+            storage_client=storage_client,
+        )
+    else:
+        # Fallback for older conversations after 24h staging TTL: verify ownership via ChatMessage
+        stmt = (
+            select(ChatMessage.attachments)
+            .join(ChatConversation, ChatConversation.id == ChatMessage.conversation_id)
+            .where(
+                ChatConversation.archived_at.is_(None),
+                func.jsonb_array_length(ChatMessage.attachments) > 0,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(200)
+        )
+        if not principal.is_playground_admin:
+            stmt = stmt.where(ChatConversation.user_id == principal.user_id)
+        rows = (await db.execute(stmt)).scalars().all()
+        matched_meta: dict[str, object] | None = None
+        for att_list in rows:
+            for item in att_list or []:
+                if isinstance(item, dict) and str(item.get("upload_id") or "") == clean_id:
+                    matched_meta = item
+                    break
+            if matched_meta is not None:
+                break
+
+        if matched_meta is None:
+            raise ApiError(
+                "Không tìm thấy tệp đính kèm hoặc bạn không có quyền truy cập.",
+                status_code=404,
+                code="ERR_AI_NOT_FOUND",
+            )
+        file_name = str(matched_meta.get("name") or file_name)
+        mime_type = str(matched_meta.get("mime_type") or mime_type)
+        storage_key = str(matched_meta.get("storage_key") or "")
+        if storage_key:
+            raw_bytes = await load_binary_object(
+                storage_client=storage_client,
+                settings=settings,
+                storage_key=storage_key,
+            )
+
+    if not raw_bytes:
+        raise ApiError(
+            "Nội dung tệp đính kèm không còn khả dụng.",
+            status_code=404,
+            code="ERR_AI_NOT_FOUND",
+        )
+
+    safe_name = re.sub(r'["\\\r\n]+', "_", file_name).strip() or "attachment.bin"
+    disposition = "inline" if inline else "attachment"
+    return Response(
+        content=raw_bytes,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{safe_name}"',
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
 @router.post("/chat/runs/{run_id}/cancel", summary="Hủy luồng sinh token đang chạy (đa worker)")
 async def cancel_chat_run(
     run_id: str,
@@ -150,6 +457,7 @@ async def cancel_chat_run(
 
 @router.get("/conversations", summary="Danh sách hội thoại của người dùng")
 async def list_conversations(
+    request: Request,
     bot_id: str | None = Query(default=None),
     source_channel: str | None = Query(default=None),
     limit: int = Query(default=30, ge=1, le=100),
@@ -166,13 +474,249 @@ async def list_conversations(
         stmt = stmt.where(ChatConversation.source_channel == source_channel)
 
     stmt = stmt.order_by(
+        ChatConversation.is_pinned.desc(),
+        ChatConversation.pinned_at.desc().nullslast(),
         ChatConversation.last_message_at.desc().nullslast(),
         ChatConversation.created_at.desc(),
     ).limit(limit)
 
     rows = (await db.execute(stmt)).scalars().all()
-    items = [ConversationSummaryResponse.model_validate(r) for r in rows]
+    active_streams: ActiveStreamRegistry | None = getattr(
+        request.app.state, "active_streams", None
+    )
+    active_map = (
+        await active_streams.get_active_run_map_for_user(principal.user_id)
+        if active_streams is not None
+        else {}
+    )
+    items = []
+    for r in rows:
+        item = ConversationSummaryResponse.model_validate(r)
+        live = active_map.get(str(r.id))
+        if live is not None:
+            item.is_streaming = True
+            item.active_run_id = live["run_id"]
+        items.append(item)
     return success_response(data={"items": items})
+
+
+@router.get(
+    "/conversations/{conversation_id}/active-stream",
+    summary="Kiểm tra hội thoại có luồng AI đang chạy nền hay không",
+)
+async def get_conversation_active_stream(
+    conversation_id: uuid.UUID,
+    request: Request,
+    principal: Principal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    await _get_owned_conversation(db, conversation_id, principal)
+    active_streams: ActiveStreamRegistry | None = getattr(
+        request.app.state, "active_streams", None
+    )
+    sess = (
+        await active_streams.get_for_conversation(conversation_id, only_running=True)
+        if active_streams is not None
+        else None
+    )
+    if sess is None:
+        return success_response(
+            data={
+                "active": False,
+                "run_id": None,
+                "bot_id": None,
+                "status": "idle",
+                "events_count": 0,
+            }
+        )
+    return success_response(
+        data={
+            "active": True,
+            "run_id": sess.run_id,
+            "bot_id": sess.bot_id,
+            "assistant_message_id": sess.assistant_message_id,
+            "status": sess.status,
+            "events_count": (
+                sess.remote_events_count if sess.is_remote else len(sess.events)
+            ),
+        }
+    )
+
+
+@router.get(
+    "/conversations/{conversation_id}/stream-resume",
+    summary="Nối lại luồng SSE đang chạy nền của hội thoại (replay đầy đủ từ đầu)",
+)
+async def resume_conversation_stream(
+    conversation_id: uuid.UUID,
+    request: Request,
+    from_index: int = Query(default=0, ge=0),
+    principal: Principal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    await _get_owned_conversation(db, conversation_id, principal)
+    active_streams: ActiveStreamRegistry | None = getattr(
+        request.app.state, "active_streams", None
+    )
+    sess = (
+        await active_streams.get_for_conversation(conversation_id, only_running=False)
+        if active_streams is not None
+        else None
+    )
+    if sess is None:
+        raise ApiError(
+            "Không có luồng phản hồi đang chạy cho hội thoại này.",
+            status_code=404,
+            code="ERR_AI_NO_ACTIVE_STREAM",
+        )
+    assert active_streams is not None
+    return StreamingResponse(
+        active_streams.subscribe(
+            sess,
+            start_index=from_index,
+            is_disconnected=request.is_disconnected,
+        ),
+        media_type="text/event-stream; charset=utf-8",
+        headers=SSE_HEADERS,
+    )
+
+
+def _format_size_label(size_bytes: int | None) -> str:
+    if not size_bytes or size_bytes <= 0:
+        return ""
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.1f} MB"
+    if size_bytes >= 1024:
+        return f"{max(1, round(size_bytes / 1024))} KB"
+    return f"{size_bytes} B"
+
+
+@router.get(
+    "/library",
+    summary="Thư viện tệp tài liệu, ảnh và tệp AI tạo ra của người dùng",
+)
+async def list_user_library(
+    category: Literal["all", "image", "video", "file"] = Query(default="all"),
+    source_channel: str | None = Query(default=None),
+    limit: int = Query(default=60, ge=1, le=200),
+    principal: Principal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = (
+        select(
+            ChatMessage.id,
+            ChatMessage.conversation_id,
+            ChatMessage.attachments,
+            ChatMessage.created_at,
+            ChatConversation.title,
+        )
+        .join(ChatConversation, ChatConversation.id == ChatMessage.conversation_id)
+        .where(
+            ChatConversation.user_id == principal.user_id,
+            ChatConversation.archived_at.is_(None),
+            func.jsonb_array_length(ChatMessage.attachments) > 0,
+        )
+        .order_by(ChatMessage.created_at.desc())
+        .limit(250)
+    )
+    if source_channel:
+        stmt = stmt.where(ChatConversation.source_channel == source_channel)
+
+    rows = (await db.execute(stmt)).all()
+    all_items: list[LibraryItemResponse] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for msg_id, conv_id, attachments, created_at, conv_title in rows:
+        for idx, raw in enumerate(attachments or []):
+            if not isinstance(raw, dict):
+                continue
+            raw_kind = str(raw.get("kind") or "")
+            if raw_kind == "export_card":
+                export_id = str(raw.get("export_id") or "").strip()
+                dedupe_key = ("export", f"{msg_id}:{export_id or idx}")
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                formats = [str(f).lower() for f in (raw.get("formats") or []) if f]
+                primary_ext = formats[0] if formats else "docx"
+                title = str(raw.get("title") or raw.get("filename_base") or "Tài liệu Picare AI")
+                fmts_text = " · ".join(f.upper() for f in formats[:3]) or "DOCX"
+                all_items.append(
+                    LibraryItemResponse(
+                        id=f"exp:{msg_id}:{export_id or idx}",
+                        kind="file",
+                        origin="ai_export",
+                        name=title,
+                        subtitle=f"Tài liệu AI · {fmts_text}",
+                        extension=primary_ext,
+                        mime_type="",
+                        size_bytes=None,
+                        conversation_id=conv_id,
+                        conversation_title=str(conv_title or ""),
+                        message_id=msg_id,
+                        export_id=export_id or None,
+                        filename_base=str(raw.get("filename_base") or "picare_report"),
+                        formats=formats or ["docx", "pdf"],
+                        created_at=created_at,
+                    )
+                )
+            elif raw_kind in {"user_image", "user_file"}:
+                upload_id = str(raw.get("upload_id") or "").strip()
+                name = str(raw.get("name") or "Tệp đính kèm")
+                dedupe_key = ("upload", upload_id or f"{msg_id}:{name}:{idx}")
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                ext = str(raw.get("extension") or "").lower()
+                mime = str(raw.get("mime_type") or "")
+                size_bytes = (
+                    int(raw["size_bytes"])
+                    if isinstance(raw.get("size_bytes"), (int, float))
+                    else None
+                )
+                is_img = raw_kind == "user_image" or mime.startswith("image/")
+                is_vid = mime.startswith("video/") or ext in {"mp4", "mov", "webm"}
+                lib_kind: Literal["image", "video", "file"] = (
+                    "image" if is_img else "video" if is_vid else "file"
+                )
+                size_txt = _format_size_label(size_bytes)
+                prefix = "Ảnh đã gửi" if is_img else "Video đã gửi" if is_vid else "Tệp đã gửi"
+                ext_txt = ext.upper() if ext else ""
+                subtitle_parts = [p for p in (prefix, ext_txt, size_txt) if p]
+                all_items.append(
+                    LibraryItemResponse(
+                        id=f"upl:{upload_id or f'{msg_id}:{idx}'}",
+                        kind=lib_kind,
+                        origin="user_upload",
+                        name=name,
+                        subtitle=" · ".join(subtitle_parts),
+                        extension=ext,
+                        mime_type=mime,
+                        size_bytes=size_bytes,
+                        conversation_id=conv_id,
+                        conversation_title=str(conv_title or ""),
+                        message_id=msg_id,
+                        upload_id=upload_id or None,
+                        created_at=created_at,
+                    )
+                )
+
+    counts = {
+        "all": len(all_items),
+        "image": sum(1 for it in all_items if it.kind == "image"),
+        "video": sum(1 for it in all_items if it.kind == "video"),
+        "file": sum(1 for it in all_items if it.kind == "file"),
+    }
+    filtered = (
+        all_items if category == "all" else [it for it in all_items if it.kind == category]
+    )[:limit]
+
+    return success_response(
+        data={
+            "items": [it.model_dump(mode="json") for it in filtered],
+            "counts": counts,
+        }
+    )
 
 
 @router.get("/conversations/{conversation_id}", summary="Chi tiết 1 hội thoại")
@@ -195,6 +739,12 @@ async def patch_conversation(
     conv = await _get_owned_conversation(db, conversation_id, principal)
     if payload.title is not None:
         conv.title = payload.title.strip()
+    if payload.pinned is True:
+        conv.is_pinned = True
+        conv.pinned_at = datetime.now(UTC)
+    elif payload.pinned is False:
+        conv.is_pinned = False
+        conv.pinned_at = None
     if payload.archived is True:
         conv.archived_at = datetime.now(UTC)
     elif payload.archived is False:
