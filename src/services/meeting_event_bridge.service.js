@@ -91,11 +91,72 @@ function subscribeToMeetingEvents(socketService) {
 
     if (targetUserIds.length === 0) return;
 
-    // A. Unified User Notifications channel -> instant <30ms Socket.IO relay
+    // A. Unified User Notifications channel -> instant <30ms Socket.IO relay + selective Remote OS Push
     if (channel === USER_NOTIFICATIONS_REDIS_CHANNEL) {
       if (!ALLOWED_USER_NOTIFICATION_EVENTS.has(eventName)) return;
       if (socketService && typeof socketService.emitToUsers === "function") {
         socketService.emitToUsers(targetUserIds, eventName, data);
+      }
+
+      if (
+        eventName === "notification_created" &&
+        data.push === true &&
+        data.item
+      ) {
+        const item = data.item;
+        const p = data.pushPayload || {};
+        const fallbackBody = [
+          item.leadStrong,
+          item.messageText,
+          item.highlightValue,
+          item.trailingText,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+
+        const extraData = {};
+        if (item.metadata && typeof item.metadata === "object") {
+          for (const key of [
+            "projectId",
+            "workstreamId",
+            "subTaskId",
+            "meetingId",
+            "sessionId",
+            "jdId",
+            "memberId",
+            "conversationId",
+          ]) {
+            if (item.metadata[key]) {
+              extraData[key] = String(item.metadata[key]);
+            }
+          }
+          if (item.metadata.approvalMeta?.approvalKind) {
+            extraData.approvalKind = String(item.metadata.approvalMeta.approvalKind);
+          }
+          if (item.metadata.approvalMeta?.requestCode) {
+            extraData.approvalCode = String(item.metadata.approvalMeta.requestCode);
+          }
+        }
+
+        void PushNotificationService.sendOfficeNotificationPush({
+          targetUserIds,
+          domain: p.domain || item.domain || "system",
+          eventType: p.eventType || item.eventType || "SYSTEM",
+          notificationId: item.id || "",
+          title: p.title || item.categoryLabel || item.leadStrong || "Picare Office",
+          subtitle: p.subtitle ?? (item.subMeta || null),
+          body: p.body || fallbackBody || item.categoryLabel || "Bạn có thông báo mới",
+          threadId: p.threadId || "",
+          priority: p.priority || (item.requiresAction ? "high" : "normal"),
+          entityId: item.entityId || "",
+          entityCode: item.entityCode || item.code || "",
+          mobileRoute: item.mobileRoute || "",
+          avatarUrl: item.actorAvatarUrl || null,
+          extraData,
+        }).catch((err) => {
+          console.warn("[EVENT_BRIDGE]: Office push error:", err.message);
+        });
       }
       return;
     }

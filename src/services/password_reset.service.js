@@ -7,7 +7,10 @@ const User = require("../models/user.model");
 const MailService = require("./mail.service");
 const SocketService = require("./socket.service");
 const ErrorCodes = require("../common/exceptions/error_codes");
-const { USER_STATUS } = require("../common/enum/user.enum");
+const {
+  USER_STATUS,
+  USER_DEACTIVATION_REASONS,
+} = require("../common/enum/user.enum");
 const { normalizeIpAddress } = require("../utils/ip.util");
 const {
   BaseException,
@@ -171,6 +174,11 @@ class PasswordResetService {
     }
 
     if (user.status !== USER_STATUS.ACTIVE) {
+      if (
+        user.deactivatedReason === USER_DEACTIVATION_REASONS.USER_SELF_DELETE
+      ) {
+        throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_DELETED);
+      }
       throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_INACTIVE);
     }
 
@@ -405,6 +413,11 @@ class PasswordResetService {
       throw new NotFoundException(ErrorCodes.USER_NOT_FOUND);
     }
     if (user.status !== USER_STATUS.ACTIVE) {
+      if (
+        user.deactivatedReason === USER_DEACTIVATION_REASONS.USER_SELF_DELETE
+      ) {
+        throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_DELETED);
+      }
       throw new ForbiddenException(ErrorCodes.AUTH_ACCOUNT_INACTIVE);
     }
 
