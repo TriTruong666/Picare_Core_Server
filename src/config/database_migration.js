@@ -393,6 +393,55 @@ async function runDatabaseMigrations(customSequelize = sequelize) {
       );
       CREATE INDEX IF NOT EXISTS idx_security_audit_logs_user_created ON security_audit_logs (user_id, "createdAt" DESC);
       CREATE INDEX IF NOT EXISTS idx_security_audit_logs_event_type ON security_audit_logs (event_type);
+
+      CREATE TABLE IF NOT EXISTS account_deletion_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL,
+        email VARCHAR(255),
+        reason_code VARCHAR(64) NOT NULL DEFAULT 'OTHER',
+        reason_detail TEXT,
+        status VARCHAR(32) NOT NULL DEFAULT 'PENDING_PURGE',
+        scheduled_purge_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        requested_ip VARCHAR(100),
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        completed_at TIMESTAMP WITH TIME ZONE,
+        "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_account_deletion_requests_user_created
+        ON account_deletion_requests (user_id, "createdAt" DESC);
+      CREATE INDEX IF NOT EXISTS idx_account_deletion_requests_status_purge
+        ON account_deletion_requests (status, scheduled_purge_at);
+
+      CREATE TABLE IF NOT EXISTS user_blocks (
+        blocker_user_id UUID NOT NULL,
+        blocked_user_id UUID NOT NULL,
+        reason TEXT,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (blocker_user_id, blocked_user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked_user
+        ON user_blocks (blocked_user_id);
+
+      CREATE TABLE IF NOT EXISTS chat_safety_reports (
+        report_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        reporter_user_id UUID NOT NULL,
+        target_type VARCHAR(32) NOT NULL,
+        target_id VARCHAR(255) NOT NULL,
+        target_user_id UUID,
+        conversation_id UUID,
+        reason_code VARCHAR(64) NOT NULL,
+        detail TEXT,
+        status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+        reviewed_by UUID,
+        reviewed_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_safety_reports_reporter_created
+        ON chat_safety_reports (reporter_user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_chat_safety_reports_status_created
+        ON chat_safety_reports (status, created_at DESC);
     `);
 
     if (userTableCheck?.[0]?.table_exists) {
@@ -439,6 +488,39 @@ async function runDatabaseMigrations(customSequelize = sequelize) {
             ALTER TABLE security_audit_logs
               ADD CONSTRAINT fk_security_audit_logs_user_id
               FOREIGN KEY (user_id) REFERENCES users (user_id)
+              ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'account_deletion_requests'::regclass
+              AND conname = 'fk_account_deletion_requests_user_id'
+          ) THEN
+            ALTER TABLE account_deletion_requests
+              ADD CONSTRAINT fk_account_deletion_requests_user_id
+              FOREIGN KEY (user_id) REFERENCES users (user_id)
+              ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'user_blocks'::regclass
+              AND conname = 'fk_user_blocks_blocker_user_id'
+          ) THEN
+            ALTER TABLE user_blocks
+              ADD CONSTRAINT fk_user_blocks_blocker_user_id
+              FOREIGN KEY (blocker_user_id) REFERENCES users (user_id)
+              ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'user_blocks'::regclass
+              AND conname = 'fk_user_blocks_blocked_user_id'
+          ) THEN
+            ALTER TABLE user_blocks
+              ADD CONSTRAINT fk_user_blocks_blocked_user_id
+              FOREIGN KEY (blocked_user_id) REFERENCES users (user_id)
               ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
           END IF;
         END $$;

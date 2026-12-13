@@ -319,6 +319,25 @@ class AuthController {
       next(error);
     }
   }
+
+  static async deleteAccount(req, res, next) {
+    try {
+      AuthController.validateRequest(req);
+      const result = await AuthService.deleteAccount({
+        userId: req.user.userId,
+        currentPassword: req.body.currentPassword,
+        reasonCode: req.body.reasonCode,
+        reasonDetail: req.body.reasonDetail,
+        ipAddress: getRequestIp(req),
+        sessionId: req.user?.sessionId || req.user?.sid || null,
+      });
+      AuthController.clearAuthCookie(res);
+      const { message, ...payload } = result;
+      return ResponseHandler.success(res, payload, message);
+    } catch (error) {
+      next(error);
+    }
+  }
 }
 
 module.exports = AuthController;
