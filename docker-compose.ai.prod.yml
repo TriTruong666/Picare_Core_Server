@@ -1,0 +1,153 @@
+# Production Picare Core AI stack (Picare Intelligence — intelligence.picare.vn)
+# Deployed to VPS at ~/projects/picare-hub/server/core-ai/
+# Usage:
+#   docker compose -p picare-core-ai -f docker-compose.ai.prod.yml up -d --build --wait
+#   docker exec picare-core-ai-api alembic upgrade head
+#   docker exec picare-core-ai-api python -m app.scripts.seed_defaults
+#   docker exec picare-core-ai-api python -m app.scripts.seed_mobile_app_guide_kb
+
+services:
+  ai-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: picare-core-ai-postgres
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "maintenance_work_mem=256MB"
+      - "-c"
+      - "effective_cache_size=1536MB"
+      - "-c"
+      - "max_connections=150"
+    environment:
+      POSTGRES_DB: ${AI_DB_NAME:-picare_ai_db}
+      POSTGRES_USER: ${AI_DB_USER:-picare_ai}
+      POSTGRES_PASSWORD: ${AI_DB_PASSWORD:?AI_DB_PASSWORD is required}
+    volumes:
+      - picare-core-ai-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AI_DB_USER:-picare_ai} -d ${AI_DB_NAME:-picare_ai_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - picare-ai-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  ai-redis:
+    image: redis:7-alpine
+    container_name: picare-core-ai-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--requirepass"
+      - "${AI_REDIS_PASSWORD:?AI_REDIS_PASSWORD is required}"
+      - "--appendonly"
+      - "yes"
+      - "--maxmemory"
+      - "512mb"
+      - "--maxmemory-policy"
+      - "noeviction"
+    environment:
+      REDISCLI_AUTH: ${AI_REDIS_PASSWORD:?AI_REDIS_PASSWORD is required}
+    volumes:
+      - picare-core-ai-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - picare-ai-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  core-ai-api:
+    build:
+      context: ./services/core_ai
+    image: ${PICARE_CORE_AI_IMAGE:-picare-core-ai:latest}
+    container_name: picare-core-ai-api
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      ENVIRONMENT: prod
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8020"
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+    volumes:
+      - picare-core-ai-local-storage:/app/data/local_storage
+    depends_on:
+      ai-postgres:
+        condition: service_healthy
+      ai-redis:
+        condition: service_healthy
+    networks:
+      - picare-ai-network
+      - picare-network
+      - picare-office-data
+      - web_network
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  core-ai-worker:
+    image: ${PICARE_CORE_AI_IMAGE:-picare-core-ai:latest}
+    pull_policy: never
+    container_name: picare-core-ai-worker
+    init: true
+    restart: unless-stopped
+    command: ["arq", "app.worker.WorkerSettings"]
+    env_file:
+      - .env
+    environment:
+      ENVIRONMENT: prod
+    volumes:
+      - picare-core-ai-local-storage:/app/data/local_storage
+    healthcheck:
+      test: ["CMD", "arq", "--check", "app.worker.WorkerSettings"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+    depends_on:
+      ai-postgres:
+        condition: service_healthy
+      ai-redis:
+        condition: service_healthy
+    networks:
+      - picare-ai-network
+      - picare-network
+      - picare-office-data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+networks:
+  picare-ai-network:
+    driver: bridge
+  picare-network:
+    external: true
+  picare-office-data:
+    external: true
+  web_network:
+    external: true
+
+volumes:
+  picare-core-ai-postgres-data:
+  picare-core-ai-redis-data:
+  picare-core-ai-local-storage:

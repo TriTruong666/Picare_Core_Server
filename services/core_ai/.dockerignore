@@ -6,7 +6,8 @@ __pycache__/
 .env
 .env.local
 tests/
-data/
+/data/
+!app/data/
 logs/
 .git/
 .DS_Store
