@@ -700,6 +700,48 @@ test("VoipPushService signs ES256 APNs VoIP pushes, sends FCM v1 high-priority c
     assert.equal(apnsRequests[0].headers["apns-priority"], "10");
     assert.equal(apnsRequests[0].body.call.hasVideo, true);
 
+    // 2b. Verify direct APNs Alert batch headers (`apns-push-type: alert`, strip `.voip` topic)
+    const alertRequests = [];
+    const mockAlertConnectFn = (host) => {
+      assert.equal(host, "https://api.sandbox.push.apple.com");
+      const client = new EventEmitter();
+      client.close = () => {};
+      client.request = (headers) => {
+        const req = new EventEmitter();
+        req.setTimeout = () => {};
+        req.setEncoding = () => {};
+        req.end = (chunk) => {
+          alertRequests.push({ headers, body: JSON.parse(chunk) });
+          setImmediate(() => {
+            req.emit("response", { ":status": 200 });
+            req.emit("end");
+          });
+        };
+        return req;
+      };
+      return client;
+    };
+    const alertRes = await VoipPushService.sendApnsAlertBatch(
+      [
+        {
+          tokenId: "alert-tok-1",
+          token: "good-alert-token-12345",
+          appBundleId: "vn.picare.office",
+          title: "Picare Office",
+          body: "Kiểm tra APNs IPv4",
+          sound: "chat_notification_sound_mobile.wav",
+          priority: "high",
+          data: { domain: "task" },
+        },
+      ],
+      { connectFn: mockAlertConnectFn },
+    );
+    assert.equal(alertRes.sent, 1);
+    assert.equal(alertRequests[0].headers["apns-topic"], "vn.picare.office");
+    assert.equal(alertRequests[0].headers["apns-push-type"], "alert");
+    assert.equal(alertRequests[0].headers["apns-priority"], "10");
+    assert.equal(alertRequests[0].body.aps.alert.title, "Picare Office");
+
     // 3. Verify FCM HTTP v1 OAuth2 + high-priority data-only Android call wakeup
     const fcmCalls = [];
     const mockFetchFn = async (url, init) => {

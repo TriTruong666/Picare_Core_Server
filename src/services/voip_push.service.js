@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const http2 = require("http2");
+const tls = require("tls");
 const jwt = require("jsonwebtoken");
 const appConfig = require("../config/app.config");
 
@@ -164,11 +165,47 @@ class VoipPushService {
   }
 
   /**
+   * Opens an HTTP/2 session to Apple APNs over IPv4 (`family: 4`, `autoSelectFamily: false`).
+   * On IPv4-only Docker VPS hosts with >250ms RTT to Apple APNs, Node 20's default Happy
+   * Eyeballs (`autoSelectFamilyAttemptTimeout: 250ms`) falls over to unreachable IPv6
+   * addresses (`ENETUNREACH`) and cancels pending HTTP/2 streams with `ETIMEDOUT`.
+   */
+  static _connectApns(host, connectFn = null) {
+    if (typeof connectFn === "function") {
+      return connectFn(host);
+    }
+    const client = http2.connect(host, {
+      createConnection: (authority) =>
+        tls.connect({
+          host: authority.hostname,
+          port: Number(authority.port || 443),
+          servername: authority.hostname,
+          ALPNProtocols: ["h2"],
+          family: 4,
+          autoSelectFamily: false,
+        }),
+    });
+    client.on("error", (err) => {
+      client._picareLastSessionError =
+        err?.code || err?.message || String(err || "");
+    });
+    return client;
+  }
+
+  /**
    * Sends a single APNs HTTP/2 request over an already-connected `http2.ClientHttp2Session`.
    * Returns `{ ok, statusCode, reason }`.
    */
   static _sendSingleApnsRequest(client, { token, headers, bodyString }) {
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result) => {
+        if (!settled) {
+          settled = true;
+          resolve(result);
+        }
+      };
+
       const req = client.request({
         ":method": "POST",
         ":path": `/3/device/${encodeURIComponent(String(token || "").trim())}`,
@@ -177,11 +214,11 @@ class VoipPushService {
 
       let statusCode = 0;
       let responseText = "";
-      req.setTimeout(5000, () => {
+      req.setTimeout(10000, () => {
         try {
           req.close();
         } catch {}
-        resolve({ ok: false, statusCode: 0, reason: "timeout" });
+        finish({ ok: false, statusCode: 0, reason: "timeout" });
       });
       req.on("response", (respHeaders) => {
         statusCode = Number(respHeaders?.[":status"] || 0);
@@ -192,24 +229,27 @@ class VoipPushService {
       });
       req.on("end", () => {
         if (statusCode >= 200 && statusCode < 300) {
-          resolve({ ok: true, statusCode, reason: "" });
+          finish({ ok: true, statusCode, reason: "" });
           return;
         }
         let reason = "";
         try {
           reason = JSON.parse(responseText || "{}").reason || "";
         } catch {}
-        resolve({
+        finish({
           ok: false,
           statusCode,
           reason: reason || responseText || "unknown",
         });
       });
       req.on("error", (err) => {
-        resolve({
+        const sessionHint = client?._picareLastSessionError
+          ? ` [${client._picareLastSessionError}]`
+          : "";
+        finish({
           ok: false,
           statusCode: 0,
-          reason: err?.message || String(err),
+          reason: `${err?.message || String(err)}${sessionHint}`,
         });
       });
       req.end(bodyString);
@@ -239,12 +279,11 @@ class VoipPushService {
     const providerJwt = this.createApnsProviderJwt(apnsCfg);
     const bodyString = JSON.stringify(this.buildApnsVoipPayload(callInfo));
     const expirationSec = Math.floor(Date.now() / 1000) + (options.ttlSeconds || 35);
-    const connectFn = options.connectFn || http2.connect;
     const allowSandboxFallback =
       !options.connectFn && apnsCfg.host === APNS_PROD_HOST;
 
-    const client = connectFn(apnsCfg.host);
-    client.on("error", () => {});
+    const client = this._connectApns(apnsCfg.host, options.connectFn);
+    if (options.connectFn) client.on("error", () => {});
 
     let sent = 0;
     const invalidTokenIds = [];
@@ -300,8 +339,7 @@ class VoipPushService {
     }
 
     if (sandboxRetryRows.length > 0) {
-      const sbClient = http2.connect(APNS_SANDBOX_HOST);
-      sbClient.on("error", () => {});
+      const sbClient = this._connectApns(APNS_SANDBOX_HOST);
       try {
         await Promise.all(
           sandboxRetryRows.map(async ({ row, headers }) => {
@@ -397,12 +435,11 @@ class VoipPushService {
     }
 
     const providerJwt = this.createApnsProviderJwt(apnsCfg);
-    const connectFn = options.connectFn || http2.connect;
     const allowSandboxFallback =
       !options.connectFn && apnsCfg.host === APNS_PROD_HOST;
 
-    const client = connectFn(apnsCfg.host);
-    client.on("error", () => {});
+    const client = this._connectApns(apnsCfg.host, options.connectFn);
+    if (options.connectFn) client.on("error", () => {});
 
     let sent = 0;
     const invalidTokenIds = [];
@@ -458,8 +495,7 @@ class VoipPushService {
     }
 
     if (sandboxRetryItems.length > 0) {
-      const sbClient = http2.connect(APNS_SANDBOX_HOST);
-      sbClient.on("error", () => {});
+      const sbClient = this._connectApns(APNS_SANDBOX_HOST);
       try {
         await Promise.all(
           sandboxRetryItems.map(async ({ entry, headers, bodyString }) => {
