@@ -141,6 +141,14 @@ def test_handoff_stays_on_current_bot_for_mobile_guide_questions():
 
 
 def test_canonical_registry_spelling_and_routes():
+    # Also verify overview query emits valid nav cards
+    ov = resolve_mobile_app_guide(
+        "Picare Office Mobile có những chức năng chính và màn hình nào? "
+        "Giới thiệu giúp mình cấu trúc thanh điều hướng trên app.",
+        effective_role="sales",
+    )
+    assert ov.active and ov.is_overview and len(ov.nav_cards) >= 1
+
     seen_ids: set[str] = set()
     valid_prefixes = ("/(app)", "/legal", "/intern/", "/member/", "/interview/")
     for spec in MOBILE_APP_SCREENS:

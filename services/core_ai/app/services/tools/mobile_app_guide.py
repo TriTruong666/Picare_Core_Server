@@ -1299,14 +1299,19 @@ _BUSINESS_DATA_EXCLUSION_CUES: tuple[str, ...] = (
 _APP_OVERVIEW_CUES: tuple[str, ...] = (
     "tat ca man hinh",
     "cac man hinh",
+    "nhung man hinh nao",
+    "man hinh nao",
     "cac chuc nang trong app",
     "cac tinh nang trong app",
-    "co nhung chuc nang gi",
-    "co nhung tinh nang gi",
+    "co nhung chuc nang",
+    "chuc nang chinh",
+    "co nhung tinh nang",
     "app co nhung gi",
     "huong dan su dung app",
     "huong dan su dung picare office",
     "tong quan app",
+    "cau truc thanh dieu huong",
+    "cau truc dieu huong",
     "danh sach route",
     "cac route",
     "gioi thieu app picare",
@@ -1494,9 +1499,17 @@ def resolve_mobile_app_guide(
 
     if not top_candidates:
         # Fallback to overview snapshot if user asked a generic app question ("app dùng sao")
+        fallback_ids = ("home", "chat_list", "pinote_board")
+        fallback_specs = [
+            s
+            for s in MOBILE_APP_SCREENS
+            if s.screen_id in fallback_ids and effective_role in s.allowed_roles and s.navigable
+        ][:max_cards]
         return MobileAppGuideResult(
             active=True,
             is_overview=False,
+            matched_screens=tuple(fallback_specs),
+            nav_cards=tuple(_to_nav_card(s) for s in fallback_specs),
             snapshot_text=(
                 "CẤU TRÚC ĐIỀU HƯỚNG CHUNG PICARE OFFICE MOBILE:\n"
                 "- Thanh Dock dưới cùng (5 nút): Trang chủ (Tổng quan / Pimory_v2 / Pisocial), Tin nhắn, "
