@@ -123,6 +123,7 @@ from app.services.tools.pinote_suite import (
     build_pinote_action_card,
     detect_pinote_intent,
     fetch_user_pinotes_snapshot,
+    pinote_needs_ai_generation_first,
 )
 
 logger = get_logger("core_ai.orchestrator")
@@ -1584,9 +1585,17 @@ class ChatOrchestrator:
                     effective_role=effective_role,
                 )
             )
+            defer_pinote_to_post_stream = bool(
+                pinote_intent.wants_create
+                and pinote_needs_ai_generation_first(payload.message, prior_history)
+            )
             is_direct_office_action = bool(
                 meeting_intent.wants_schedule
-                or (pinote_intent.wants_create and not pinote_intent.wants_read)
+                or (
+                    pinote_intent.wants_create
+                    and not pinote_intent.wants_read
+                    and not defer_pinote_to_post_stream
+                )
             )
             is_pure_mobile_guide_turn = bool(
                 mobile_guide.active and not is_direct_office_action
@@ -2030,7 +2039,15 @@ class ChatOrchestrator:
                         },
                     )
 
-                if pinote_intent.wants_create:
+                if pinote_intent.wants_create and defer_pinote_to_post_stream:
+                    pinote_directive = (
+                        "\n\nHƯỚNG DẪN SOẠN NỘI DUNG & TỰ ĐỘNG LƯU PINOTE (BẮT BUỘC TUÂN THỦ): "
+                        "Người dùng vừa yêu cầu bạn soạn/phân tích/tổng hợp nội dung VÀ lưu trực tiếp vào Pinote. "
+                        "Hãy trình bày đầy đủ, rõ ràng và có cấu trúc Markdown đẹp (tiêu đề rõ ràng, gạch đầu dòng/bảng nếu cần). "
+                        "Ngay khi bạn viết xong, hệ thống sẽ tự động lưu trọn vẹn nội dung bạn vừa soạn vào Pinote và hiện thẻ «Mở Pinote» bên dưới — "
+                        "TUYỆT ĐỐI KHÔNG nói rằng em không có quyền tạo/lưu Pinote hay bảo người dùng tự chép tay."
+                    )
+                elif pinote_intent.wants_create:
                     try:
                         t_pn_create = time.perf_counter()
                         yield format_sse_event(
@@ -2045,52 +2062,74 @@ class ChatOrchestrator:
                         pn_card = await build_pinote_action_card(
                             message=payload.message,
                             settings=self._settings,
+                            prior_history=prior_history,
+                            attached_files_context=attached_files_context,
                         )
-                        pn_card, pn_auto_saved, pn_save_err = await auto_create_pinote_via_office(
-                            pinote_card=pn_card,
-                            settings=self._settings,
-                            auth_header=raw_auth_header,
-                        )
-                        pinote_actions_payload.append(pn_card)
-                        pn_create_ms = int((time.perf_counter() - t_pn_create) * 1000)
-                        yield format_sse_event(
-                            "tool_result",
-                            {
-                                "tool_name": "office_pinote_create",
-                                "source_db": "office",
-                                "label": "Pinote · Lưu ghi chú cá nhân",
-                                "status": "done",
-                                "latency_ms": pn_create_ms,
-                                "summary": (
-                                    f"Đã tự động lưu Pinote «{pn_card['title']}»."
-                                    if pn_auto_saved
-                                    else f"Đã soạn sẵn thẻ Pinote «{pn_card['title']}»."
-                                ),
-                            },
-                        )
-                        sched_note = ""
-                        if isinstance(pn_card.get("schedule"), dict):
-                            s_date = pn_card["schedule"].get("startDate")
-                            s_time = pn_card["schedule"].get("time")
-                            sched_note = f" (kèm lịch nhắc {s_date}" + (f" lúc {s_time}" if s_time else " cả ngày") + ")"
-                        if pn_auto_saved:
+                        if pn_card is None:
+                            # Brand-new empty chat with only "note dùm" and zero content -> ask politely instead of saving garbage!
+                            pn_create_ms = int((time.perf_counter() - t_pn_create) * 1000)
+                            yield format_sse_event(
+                                "tool_result",
+                                {
+                                    "tool_name": "office_pinote_create",
+                                    "source_db": "office",
+                                    "label": "Pinote · Chờ nội dung ghi chú",
+                                    "status": "done",
+                                    "latency_ms": pn_create_ms,
+                                    "summary": "Cần người dùng cung cấp nội dung muốn lưu vào Pinote.",
+                                },
+                            )
                             pinote_directive = (
-                                "\n\nHƯỚNG DẪN PINOTE ĐÃ TỰ ĐỘNG LƯU (BẮT BUỘC TUÂN THỦ): "
-                                "Hệ thống ĐÃ TỰ ĐỘNG TẠO VÀ LƯU THÀNH CÔNG ghi chú này trực tiếp vào Pinote "
-                                f"của người dùng với tiêu đề «{pn_card['title']}»{sched_note}. "
-                                "Hãy xác nhận ngắn gọn, tự nhiên trong 1–2 câu rằng em đã tạo và lưu xong vào Pinote rồi "
-                                "(người dùng có thể bấm «Mở Pinote» ngay trên thẻ bên dưới để xem hoặc chỉnh sửa). "
-                                "TUYỆT ĐỐI KHÔNG nói rằng em không có quyền tạo/lưu note hay yêu cầu người dùng tự chép tay."
+                                "\n\nHƯỚNG DẪN HỎI BỔ SUNG NỘI DUNG PINOTE: Người dùng chỉ nhắn ngắn gọn yêu cầu note "
+                                "nhưng cuộc trò chuyện chưa có nội dung cụ thể để lưu. Hãy hỏi lại thật tự nhiên trong 1 câu ngắn "
+                                "xem người dùng muốn em ghi chú nội dung gì (và có cần đặt lịch nhắc giờ nào không) để lưu ngay vào Pinote."
                             )
                         else:
-                            err_hint = f" (lưu tự động tạm gián đoạn: {pn_save_err})" if pn_save_err else ""
-                            pinote_directive = (
-                                "\n\nHƯỚNG DẪN THẺ PINOTE 1 CHẠM: Hệ thống đã chuẩn bị sẵn một thẻ tạo ghi chú Pinote "
-                                f"trực tiếp ngay bên dưới câu trả lời của bạn với tiêu đề «{pn_card['title']}»{sched_note}{err_hint}. "
-                                "Hãy xác nhận ngắn gọn, tự nhiên trong 1–2 câu rằng đã soạn sẵn ghi chú Pinote tương ứng "
-                                "và mời người dùng bấm nút «Lưu vào Pinote» (hoặc bấm sửa nhẹ nếu muốn) ở thẻ bên dưới. "
-                                "KHÔNG lặp lại dài dòng toàn bộ nội dung ghi chú hay khung mẫu rườm rà."
+                            pn_card, pn_auto_saved, pn_save_err = await auto_create_pinote_via_office(
+                                pinote_card=pn_card,
+                                settings=self._settings,
+                                auth_header=raw_auth_header,
                             )
+                            pinote_actions_payload.append(pn_card)
+                            pn_create_ms = int((time.perf_counter() - t_pn_create) * 1000)
+                            yield format_sse_event(
+                                "tool_result",
+                                {
+                                    "tool_name": "office_pinote_create",
+                                    "source_db": "office",
+                                    "label": "Pinote · Lưu ghi chú cá nhân",
+                                    "status": "done",
+                                    "latency_ms": pn_create_ms,
+                                    "summary": (
+                                        f"Đã tự động lưu Pinote «{pn_card['title']}»."
+                                        if pn_auto_saved
+                                        else f"Đã soạn sẵn thẻ Pinote «{pn_card['title']}»."
+                                    ),
+                                },
+                            )
+                            sched_note = ""
+                            if isinstance(pn_card.get("schedule"), dict):
+                                s_date = pn_card["schedule"].get("startDate")
+                                s_time = pn_card["schedule"].get("time")
+                                sched_note = f" (kèm lịch nhắc {s_date}" + (f" lúc {s_time}" if s_time else " cả ngày") + ")"
+                            if pn_auto_saved:
+                                pinote_directive = (
+                                    "\n\nHƯỚNG DẪN PINOTE ĐÃ TỰ ĐỘNG LƯU (BẮT BUỘC TUÂN THỦ): "
+                                    "Hệ thống ĐÃ TỰ ĐỘNG TẠO VÀ LƯU THÀNH CÔNG ghi chú này trực tiếp vào Pinote "
+                                    f"của người dùng với tiêu đề «{pn_card['title']}»{sched_note}. "
+                                    "Hãy xác nhận ngắn gọn, tự nhiên trong 1–2 câu rằng em đã tạo và lưu xong vào Pinote rồi "
+                                    "(người dùng có thể bấm «Mở Pinote» ngay trên thẻ bên dưới để xem hoặc chỉnh sửa). "
+                                    "TUYỆT ĐỐI KHÔNG nói rằng em không có quyền tạo/lưu note hay yêu cầu người dùng tự chép tay."
+                                )
+                            else:
+                                err_hint = f" (lưu tự động tạm gián đoạn: {pn_save_err})" if pn_save_err else ""
+                                pinote_directive = (
+                                    "\n\nHƯỚNG DẪN THẺ PINOTE 1 CHẠM: Hệ thống đã chuẩn bị sẵn một thẻ tạo ghi chú Pinote "
+                                    f"trực tiếp ngay bên dưới câu trả lời của bạn với tiêu đề «{pn_card['title']}»{sched_note}{err_hint}. "
+                                    "Hãy xác nhận ngắn gọn, tự nhiên trong 1–2 câu rằng đã soạn sẵn ghi chú Pinote tương ứng "
+                                    "và mời người dùng bấm nút «Lưu vào Pinote» (hoặc bấm sửa nhẹ nếu muốn) ở thẻ bên dưới. "
+                                    "KHÔNG lặp lại dài dòng toàn bộ nội dung ghi chú hay khung mẫu rườm rà."
+                                )
                     except Exception as pn_card_exc:  # noqa: BLE001
                         logger.warning("pinote_card_build_failed", error=str(pn_card_exc)[:180])
 
@@ -2746,6 +2785,56 @@ class ChatOrchestrator:
                             "executive_actions",
                             {"items": executive_actions_payload},
                         )
+                    if (
+                        defer_pinote_to_post_stream
+                        and not pinote_actions_payload
+                        and len(final_text.strip()) >= 20
+                    ):
+                        try:
+                            t_pn_post = time.perf_counter()
+                            yield format_sse_event(
+                                "tool_call",
+                                {
+                                    "tool_name": "office_pinote_create",
+                                    "source_db": "office",
+                                    "label": "Pinote · Đang lưu nội dung vào Pinote",
+                                    "status": "running",
+                                },
+                            )
+                            post_card = await build_pinote_action_card(
+                                message=payload.message,
+                                settings=self._settings,
+                                prior_history=prior_history,
+                                attached_files_context=attached_files_context,
+                                assistant_reply=final_text,
+                            )
+                            if post_card is not None:
+                                post_card, post_saved, _ = await auto_create_pinote_via_office(
+                                    pinote_card=post_card,
+                                    settings=self._settings,
+                                    auth_header=raw_auth_header,
+                                )
+                                pinote_actions_payload.append(post_card)
+                                yield format_sse_event(
+                                    "tool_result",
+                                    {
+                                        "tool_name": "office_pinote_create",
+                                        "source_db": "office",
+                                        "label": "Pinote · Lưu ghi chú cá nhân",
+                                        "status": "done",
+                                        "latency_ms": int((time.perf_counter() - t_pn_post) * 1000),
+                                        "summary": (
+                                            f"Đã tự động lưu Pinote «{post_card['title']}»."
+                                            if post_saved
+                                            else f"Đã soạn sẵn thẻ Pinote «{post_card['title']}»."
+                                        ),
+                                    },
+                                )
+                        except Exception as post_pn_exc:  # noqa: BLE001
+                            logger.warning(
+                                "pinote_post_stream_create_failed",
+                                error=str(post_pn_exc)[:180],
+                            )
                     if pinote_actions_payload:
                         yield format_sse_event(
                             "pinote_actions",
