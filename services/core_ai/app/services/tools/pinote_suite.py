@@ -524,28 +524,324 @@ def _infer_tags_from_text(text: str) -> list[str]:
     return tags[:2]
 
 
+_PINOTE_PLACEHOLDER_CONTENT_CUES: tuple[str, ...] = (
+    "chua duoc xac dinh",
+    "chua xac dinh",
+    "chua ro noi dung",
+    "chua co noi dung",
+    "khong co noi dung",
+    "khong xac dinh",
+    "noi dung chua duoc",
+    "noi dung ghi chu chua",
+    "can bo sung noi dung",
+    "chua cung cap",
+    "tbd",
+    "n/a",
+)
+
+_PINOTE_PLACEHOLDER_TITLES: frozenset[str] = frozenset(
+    {
+        "",
+        "ghi chu moi",
+        "ghi chu",
+        "pinote",
+        "note",
+        "chua duoc xac dinh",
+        "chua xac dinh",
+        "khong co tieu de",
+        "untitled",
+    }
+)
+
+_PINOTE_GENERATION_ACTION_CUES: tuple[str, ...] = (
+    "soan giup",
+    "soan dum",
+    "soan cho",
+    "viet giup",
+    "viet dum",
+    "viet cho",
+    "lap ke hoach",
+    "len ke hoach",
+    "ke hoach",
+    "lap checklist",
+    "tao checklist",
+    "checklist",
+    "phan tich",
+    "tong hop",
+    "bao cao",
+    "so ban",
+    "doanh thu",
+    "doanh so",
+    "ton kho",
+    "danh gia",
+    "so sanh",
+    "de xuat",
+    "tu van",
+    "y tuong",
+    "cac buoc",
+    "bai dien van",
+    "kich ban",
+    "quy trinh",
+    "tra cuu",
+    "kiem tra",
+    "xem giup",
+    "xem dum",
+    "tom tat",
+)
+
+_PINOTE_CONTEXT_REF_CUES: tuple[str, ...] = (
+    "cai tren",
+    "phan tren",
+    "doan tren",
+    "noi dung tren",
+    "o tren",
+    "vua roi",
+    "vua xong",
+    "vua noi",
+    "vua tra loi",
+    "ket qua nay",
+    "bao cao nay",
+    "ban nay",
+    "cai nay",
+    "thong tin nay",
+    "noi dung nay",
+    "toan bo",
+    "het lai",
+    "luu lai giup",
+    "luu lai dum",
+    "note lai giup",
+    "note lai dum",
+    "note giup",
+    "note dum",
+    "note gium",
+    "note lai di",
+    "luu vao pinote",
+)
+
+
+def _fold_pinote_vn(raw: str | None) -> str:
+    if not raw:
+        return ""
+    import unicodedata
+
+    nfc = unicodedata.normalize("NFC", str(raw)).strip().lower().replace("đ", "d")
+    stripped = "".join(
+        ch for ch in unicodedata.normalize("NFD", nfc) if unicodedata.category(ch) != "Mn"
+    )
+    return " ".join(stripped.split())
+
+
+def _strip_pinote_trigger_words(message: str) -> str:
+    cleaned = " ".join(message.strip().split())
+    stripped = re.sub(
+        r"^(?:hãy\s+|giúp\s+(?:anh|chị|em|mình|sếp|tôi|tao)\s+)?"
+        r"(?:tạo\s+pinote|lưu\s+(?:lại\s+)?(?:vào\s+)?pinote|ghi\s+(?:lại\s+)?(?:vào\s+)?pinote|"
+        r"pinote\s+(?:lại|giúp|dùm|giùm|cho)|"
+        r"note\s+(?:lại|giúp|dùm|giùm|cho|cái|vào|vô)|nốt\s+(?:lại|giúp|dùm)|"
+        r"ghi\s+chú\s+(?:lại|giúp|dùm|giùm|cho)|ghi\s+chú|tạo\s+ghi\s+chú|"
+        r"lưu\s+ghi\s+chú|viết\s+ghi\s+chú|soạn\s+ghi\s+chú|tạo\s+note|viết\s+note|lưu\s+note|"
+        r"ghi\s+lại\s+(?:giúp|dùm)|đặt\s+lịch\s+nhắc|nhắc\s+lịch|"
+        r"nhắc\s+(?:anh|chị|em|mình|sếp|tôi|tao))"
+        r"(?:\s+(?:giúp|dùm|giùm|cho)\s+(?:anh|chị|em|mình|sếp|tôi|tao))?"
+        r"(?:\s+(?:anh|chị|em|mình|sếp|tôi|tao))?"
+        r"(?:\s+(?:đi|nhé|nha|với|luôn|ạ|vào\s+pinote|lên\s+pinote))?[\s:,-]*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    # Also strip trailing filler like "dùm anh đi", "giúp mình nhé", "vào pinote đi"
+    stripped = re.sub(
+        r"[\s,.-]*(?:(?:lại|vào\s+pinote|lên\s+pinote|vô\s+pinote)?\s*"
+        r"(?:giúp|dùm|giùm|cho)?\s*(?:anh|chị|em|mình|sếp|tôi|tao)?\s*"
+        r"(?:đi|nhé|nha|với|luôn|ạ))+$",
+        "",
+        stripped,
+        flags=re.IGNORECASE,
+    ).strip(" ,.;:!?-")
+    return stripped
+
+
+def is_placeholder_pinote_text(title: str | None, content: str | None) -> bool:
+    """Return True if title/content is an empty or LLM-hallucinated placeholder."""
+    f_title = _fold_pinote_vn(title)
+    f_content = _fold_pinote_vn(content)
+    if not f_content or len(f_content) < 4:
+        return True
+    if any(cue in f_content for cue in _PINOTE_PLACEHOLDER_CONTENT_CUES):
+        return True
+    if f_title in _PINOTE_PLACEHOLDER_TITLES and len(f_content) < 28:
+        return True
+    # Content is just the trigger phrase itself ("note dùm", "lưu pinote")
+    stripped_content = _strip_pinote_trigger_words(content or "")
+    return not stripped_content
+
+
+def pinote_needs_ai_generation_first(
+    message: str,
+    prior_history: list[Any] | None = None,
+) -> bool:
+    """Return True when the user asks AI to generate/query/draft NEW content AND save it to Pinote."""
+    folded = _fold_pinote_vn(message)
+    if not folded:
+        return False
+
+    # Short follow-up like "note dùm" / "lưu phần trên vào pinote" when prior assistant answer exists
+    # already has rich content in prior_history — no need to defer!
+    has_prior_assistant = any(
+        getattr(m, "role", None) == "assistant" and len(str(getattr(m, "content", "") or "").strip()) >= 30
+        for m in (prior_history or [])[-4:]
+    )
+    stripped = _strip_pinote_trigger_words(message)
+    if has_prior_assistant and len(_fold_pinote_vn(stripped)) <= 36 and not any(
+        cue in folded for cue in _PINOTE_GENERATION_ACTION_CUES
+    ):
+        return False
+
+    # Single-turn compound ask: generate/write/analyze/query data AND save to Pinote!
+    return any(cue in folded for cue in _PINOTE_GENERATION_ACTION_CUES)
+
+
+def _extract_clean_note_from_markdown(
+    source_text: str,
+    *,
+    fallback_title_hint: str = "",
+) -> tuple[str, str]:
+    """Deterministically derive a crisp title and clean Markdown body from an AI reply."""
+    text = (source_text or "").strip()
+    if not text:
+        return "", ""
+
+    lines = text.splitlines()
+    # Drop pure conversational greeting opener (first 1 line like "Dạ Sếp, em gửi Sếp...")
+    while lines:
+        first = lines[0].strip()
+        f_first = _fold_pinote_vn(first)
+        if not first:
+            lines.pop(0)
+            continue
+        if (
+            len(first) <= 180
+            and not first.startswith(("#", "-", "*", "1.", "|", ">"))
+            and any(
+                f_first.startswith(p)
+                for p in (
+                    "da ",
+                    "da,",
+                    "chao ",
+                    "em gui ",
+                    "em xin gui ",
+                    "minh gui ",
+                    "duoi day la",
+                    "ok ",
+                    "vâng",
+                    "vang",
+                )
+            )
+        ):
+            lines.pop(0)
+            continue
+        break
+
+    # Drop trailing conversational sign-off ("Sếp cần em hỗ trợ thêm..." / "Bạn cần chỉnh sửa...")
+    while lines:
+        last = lines[-1].strip()
+        f_last = _fold_pinote_vn(last)
+        if not last or last == "---":
+            lines.pop()
+            continue
+        if (
+            len(last) <= 200
+            and not last.startswith(("#", "-", "*", "|"))
+            and any(
+                cue in f_last
+                for cue in (
+                    "can ho tro them",
+                    "can em ho tro",
+                    "can chinh sua",
+                    "bam mo pinote",
+                    "can them thong tin",
+                    "cho em biet nhe",
+                    "bao minh nhe",
+                )
+            )
+        ):
+            lines.pop()
+            continue
+        break
+
+    body = "\n".join(lines).strip() or text
+
+    # Derive title from first heading, bold phrase, or first substantive line
+    title = ""
+    for ln in body.splitlines():
+        s = ln.strip()
+        if not s or s == "---" or s.startswith("|"):
+            continue
+        heading_m = re.match(r"^#{1,4}\s+(?:\d+[.)]\s*)?(.+)$", s)
+        if heading_m:
+            title = re.sub(r"[*_`]+", "", heading_m.group(1)).strip()
+            break
+        bold_m = re.match(r"^\*\*([^*]{4,80})\*\*", s)
+        if bold_m:
+            title = bold_m.group(1).strip(" :-–")
+            break
+        cleaned_line = re.sub(r"^[-*•\d.)\s]+", "", s)
+        cleaned_line = re.sub(r"[*_`]+", "", cleaned_line).strip()
+        if len(cleaned_line) >= 6:
+            title = cleaned_line
+            break
+
+    if not title and fallback_title_hint:
+        title = fallback_title_hint.strip()
+    title = re.split(r"[.!?\n;]", title, maxsplit=1)[0].strip(" :-–#*")
+    if len(title) > 76:
+        title = title[:74].rsplit(" ", 1)[0] + "..."
+    return title, body[:15000]
+
+
+def _format_recent_history_for_pinote(
+    prior_history: list[Any] | None,
+    *,
+    max_chars: int = 7000,
+) -> tuple[str, str]:
+    """Return `(formatted_history_text, latest_assistant_text)` from recent turns."""
+    if not prior_history:
+        return "", ""
+    recent = list(prior_history)[-6:]
+    parts: list[str] = []
+    latest_assistant = ""
+    for msg in recent:
+        role = getattr(msg, "role", None)
+        content = str(getattr(msg, "content", "") or "").strip()
+        if not content:
+            continue
+        if role == "assistant":
+            latest_assistant = content
+            parts.append(f"[Trợ lý AI]:\n{content[:4500]}")
+        elif role == "user":
+            parts.append(f"[Người dùng]:\n{content[:1200]}")
+    combined = "\n\n".join(parts)
+    if len(combined) > max_chars:
+        combined = combined[-max_chars:]
+    return combined, latest_assistant
+
+
 def _build_deterministic_pinote_action(
     message: str,
     now_vn: datetime | None = None,
 ) -> dict[str, Any]:
     cleaned = " ".join(message.strip().split())
-    stripped = re.sub(
-        r"^(?:hãy\s+|giúp\s+(?:anh|chị|em|mình|sếp|tôi|tao)\s+)?"
-        r"(?:tạo\s+pinote|lưu\s+(?:vào\s+)?pinote|ghi\s+(?:vào\s+)?pinote|"
-        r"note\s+lại|nốt\s+lại|ghi\s+chú\s+lại|ghi\s+chú|tạo\s+ghi\s+chú|"
-        r"lưu\s+ghi\s+chú|tạo\s+note|đặt\s+lịch\s+nhắc|nhắc\s+lịch|"
-        r"nhắc\s+(?:anh|chị|em|mình|sếp|tôi|tao))"
-        r"(?:\s+(?:giúp|cho)\s+(?:anh|chị|em|mình|sếp|tôi|tao))?[\s:,-]*",
-        "",
-        cleaned,
-        flags=re.IGNORECASE,
-    ).strip()
-    body = stripped or cleaned
+    stripped = _strip_pinote_trigger_words(cleaned)
+    body = stripped
     if body:
         body = body[0].upper() + body[1:]
 
     # Derive crisp title (<= 72 chars)
-    first_clause = re.split(r"[.!?\n;]|,\s*(?:nhớ|nho|lưu ý|luu y|chuẩn bị|chuan bi)", body, maxsplit=1)[0].strip()
+    first_clause = (
+        re.split(r"[.!?\n;]|,\s*(?:nhớ|nho|lưu ý|luu y|chuẩn bị|chuan bi)", body, maxsplit=1)[0].strip()
+        if body
+        else ""
+    )
     title = first_clause[:72].rstrip(" ,;:-")
     if len(first_clause) > 72:
         title = title.rsplit(" ", 1)[0] + "..."
@@ -601,7 +897,8 @@ async def _call_pinote_json_llm(
     settings: Settings,
     *,
     prompt: str,
-    timeout_s: float = 10.0,
+    timeout_s: float = 12.0,
+    max_output_tokens: int = 2600,
 ) -> dict[str, Any] | None:
     client = _get_pinote_genai_client(settings)
     if client is None:
@@ -610,7 +907,7 @@ async def _call_pinote_json_llm(
     for model in _PINOTE_ASSIST_MODELS:
         cfg_kwargs: dict[str, object] = {
             "temperature": 0.15,
-            "max_output_tokens": 1200,
+            "max_output_tokens": max_output_tokens,
             "response_mime_type": "application/json",
         }
         if "flash-lite" in model:
@@ -666,23 +963,82 @@ async def build_pinote_action_card(
     message: str,
     settings: Settings,
     now_vn: datetime | None = None,
-) -> dict[str, Any]:
+    prior_history: list[Any] | None = None,
+    attached_files_context: str = "",
+    assistant_reply: str = "",
+) -> dict[str, Any] | None:
     """
-    Build a structured 1-tap Pinote Action Card from natural Vietnamese user input
-    (AI JSON extraction with deterministic Vietnamese date/time fallback).
+    Build a structured 1-tap Pinote Action Card from natural Vietnamese user input,
+    seamlessly incorporating `assistant_reply`, `prior_history`, and `attached_files_context`
+    so short follow-ups ("note dùm", "lưu cái trên") or compound generate+note requests
+    NEVER save placeholder text like "Ghi chú mới" / "Chưa được xác định".
+
+    Returns `None` only when there is genuinely zero content anywhere (e.g. brand-new
+    empty chat where user only wrote "note dùm").
     """
     now = now_vn or datetime.now(VN_TZ)
     fallback = _build_deterministic_pinote_action(message, now_vn=now)
     weekday_vn = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ nhật"][now.weekday()]
 
+    history_text, latest_assistant = _format_recent_history_for_pinote(prior_history)
+    primary_rich_source = (assistant_reply or "").strip() or latest_assistant
+    attached_clean = (attached_files_context or "").strip()[:4000]
+
+    stripped_user_body = _strip_pinote_trigger_words(message)
+    folded_msg = _fold_pinote_vn(message)
+    has_standalone_user_body = bool(
+        stripped_user_body
+        and len(_fold_pinote_vn(stripped_user_body)) >= 6
+        and not any(
+            _fold_pinote_vn(stripped_user_body) in {c, f"lai {c}"}
+            for c in _PINOTE_CONTEXT_REF_CUES
+        )
+    )
+    refers_to_context = bool(
+        assistant_reply.strip()
+        or not has_standalone_user_body
+        or any(cue in folded_msg for cue in _PINOTE_CONTEXT_REF_CUES)
+    )
+
+    # Guard: brand-new empty chat where user literally wrote only "note dùm" with zero content anywhere
+    if not has_standalone_user_body and not primary_rich_source and not attached_clean:
+        return None
+
+    context_sections: list[str] = []
+    if assistant_reply.strip():
+        context_sections.append(
+            "=== NỘI DUNG TRỢ LÝ AI VỪA SOẠN CHO NGƯỜI DÙNG (NGUỒN CHÍNH ĐỂ LƯU VÀO PINOTE) ===\n"
+            + assistant_reply.strip()[:8000]
+        )
+    elif refers_to_context and history_text:
+        context_sections.append(
+            "=== NGỮ CẢNH HỘI THOẠI GẦN NHẤT (NGUỒN NỘI DUNG NGƯỜI DÙNG MUỐN NOTE LẠI) ===\n"
+            + history_text
+        )
+    if attached_clean:
+        context_sections.append(
+            "=== TỆP / GHI CHÚ ĐÍNH KÈM ===\n" + attached_clean
+        )
+
+    context_block = "\n\n".join(context_sections)
+    context_rule = (
+        "- QUAN TRỌNG: Người dùng đang yêu cầu lưu nội dung từ ngữ cảnh hội thoại / bài trợ lý vừa soạn ở trên. "
+        "Hãy đặt `title` cụ thể phản ánh đúng chủ đề chính (TUYỆT ĐỐI KHÔNG đặt là 'Ghi chú mới') và viết `content` "
+        "đầy đủ, chi tiết, sạch sẽ dưới dạng Markdown (giữ nguyên các mục chính, số liệu, checklist, bảng/gạch đầu dòng; "
+        "chỉ bỏ câu chào hỏi thừa). TUYỆT ĐỐI KHÔNG bao giờ viết 'Chưa được xác định' hay 'Chưa rõ nội dung'.\n"
+        if context_block
+        else "- Đặt `title` cụ thể, ngắn gọn <= 70 ký tự (không chứa lời nhờ vả 'note dùm'), và `content` rõ ràng.\n"
+    )
+
     prompt = (
-        "Trích xuất yêu cầu tạo ghi chú Pinote từ câu nói/nhắn của người dùng thành JSON hợp lệ.\n"
+        "Trích xuất yêu cầu tạo ghi chú Pinote thành JSON hợp lệ.\n"
         f"Thời điểm hiện tại (Việt Nam UTC+7): {now.strftime('%Y-%m-%d %H:%M')} ({weekday_vn}).\n"
         f"Danh sách tag gợi ý ưu tiên: {', '.join(DEFAULT_PINOTE_TAG_NAMES)}.\n"
+        f"{context_rule}"
         "Trả về ĐÚNG JSON với schema:\n"
         "{\n"
-        '  "title": "Tiêu đề ngắn gọn <= 70 ký tự, không chứa lời nhờ vả",\n'
-        '  "content": "Nội dung ghi chú rõ ràng, sạch sẽ (dùng gạch đầu dòng - nếu có nhiều ý)",\n'
+        '  "title": "Tiêu đề cụ thể ngắn gọn <= 75 ký tự, không chứa lời nhờ vả",\n'
+        '  "content": "Nội dung ghi chú Markdown đầy đủ, rõ ràng, sạch sẽ",\n'
         '  "suggested_tags": ["1-2 tag phù hợp nhất"],\n'
         '  "schedule": null hoặc {\n'
         '    "mode": "reminder" hoặc "duration",\n'
@@ -692,22 +1048,54 @@ async def build_pinote_action_card(
         '    "allDay": true hoặc false\n'
         "  }\n"
         "}\n\n"
-        f"Yêu cầu người dùng:\n{message.strip()[:2000]}"
+        + (f"{context_block}\n\n" if context_block else "")
+        + f"Yêu cầu người dùng:\n{message.strip()[:2000]}"
     )
 
-    ai_json = await _call_pinote_json_llm(settings, prompt=prompt, timeout_s=6.0)
-    if not ai_json:
-        return fallback
+    ai_json = await _call_pinote_json_llm(
+        settings,
+        prompt=prompt,
+        timeout_s=12.0 if context_block else 7.0,
+        max_output_tokens=2800 if context_block else 1200,
+    )
 
-    title = str(ai_json.get("title") or "").strip()[:160] or fallback["title"]
-    content = str(ai_json.get("content") or "").strip()[:4000] or fallback["content"]
-    raw_tags = ai_json.get("suggested_tags")
+    title = str((ai_json or {}).get("title") or "").strip()[:160]
+    content = str((ai_json or {}).get("content") or "").strip()[:15000]
+    raw_tags = (ai_json or {}).get("suggested_tags")
     tags = (
         [str(t).strip()[:40] for t in raw_tags if str(t).strip()][:3]
         if isinstance(raw_tags, list)
-        else fallback["suggested_tags"]
+        else []
     )
-    schedule = normalize_pinote_schedule(ai_json.get("schedule")) or fallback["schedule"]
+    schedule = normalize_pinote_schedule((ai_json or {}).get("schedule")) or fallback["schedule"]
+
+    # Defense-in-depth: NEVER allow placeholder title/content ("Ghi chú mới" / "Chưa được xác định")
+    if is_placeholder_pinote_text(title, content):
+        if primary_rich_source:
+            fb_title, fb_body = _extract_clean_note_from_markdown(
+                primary_rich_source,
+                fallback_title_hint=stripped_user_body,
+            )
+            if fb_body:
+                title = fb_title or "Ghi chú từ Picare Intelligence"
+                content = fb_body
+        elif has_standalone_user_body:
+            title = fallback["title"]
+            content = fallback["content"]
+        else:
+            return None
+
+    # Also upgrade generic title if we have rich content (e.g. LLM filled great content but generic title)
+    if _fold_pinote_vn(title) in _PINOTE_PLACEHOLDER_TITLES and content:
+        derived_title, _ = _extract_clean_note_from_markdown(
+            content,
+            fallback_title_hint=stripped_user_body,
+        )
+        if derived_title and _fold_pinote_vn(derived_title) not in _PINOTE_PLACEHOLDER_TITLES:
+            title = derived_title
+
+    if not tags:
+        tags = _infer_tags_from_text(f"{title} {content[:400]}")
 
     return {
         "kind": "pinote_action",
