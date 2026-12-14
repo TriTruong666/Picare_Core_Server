@@ -864,12 +864,6 @@ GLOSSARY_SEED: list[dict[str, Any]] = [
         "department": "ecom",
     },
     {
-        "term": "WMS",
-        "expansion": "Warehouse Management System — Hệ thống quản lý kho vận Picare",
-        "synonyms": ["quản lý kho", "tồn kho", "chuyển kho"],
-        "department": "warehouse",
-    },
-    {
         "term": "SFA",
         "expansion": "Sales Force Automation — Hệ thống quản lý đội ngũ kinh doanh & khách hàng B2B",
         "synonyms": ["kinh doanh b2b", "đội sales", "chăm sóc khách hàng"],
@@ -968,7 +962,7 @@ GLOSSARY_SEED: list[dict[str, Any]] = [
     {
         "term": "WMS",
         "expansion": "Warehouse Management System — Hệ thống quản trị tồn kho, lô hàng, hạn dùng FEFO, chuyển kho & giao vận Picare",
-        "synonyms": ["hệ thống kho", "quản lý kho", "picare wms"],
+        "synonyms": ["hệ thống kho", "quản lý kho", "tồn kho", "chuyển kho", "picare wms"],
         "department": "warehouse",
     },
     {

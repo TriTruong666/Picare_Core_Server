@@ -96,17 +96,18 @@ async def _sync_mobile_glossary(db: AsyncSession) -> int:
             db.add(
                 KbGlossaryTerm(
                     term=item["term"],
-                    aliases=list(item.get("aliases") or []),
+                    synonyms=list(item.get("synonyms") or []),
                     expansion=item["expansion"],
-                    category=item.get("category") or "product",
+                    department=item.get("department") or "general",
                     is_active=True,
                     created_by="seed:mobile_app_guide",
                 )
             )
             inserted += 1
         else:
-            existing.aliases = list(item.get("aliases") or [])
+            existing.synonyms = list(item.get("synonyms") or [])
             existing.expansion = item["expansion"]
+            existing.department = item.get("department") or existing.department
             existing.is_active = True
     await db.flush()
     return inserted
