@@ -611,10 +611,285 @@ def _make_export_card(
     }
 
 
+def _build_sfa_focused_team_visuals(
+    message: str,
+    sfa_data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]]] | None:
+    """Build dedicated KPI Grid, Member Chart & Excel sheets when user asks about specific SFA team(s)."""
+    focused_teams: list[dict[str, Any]] = list(sfa_data.get("focused_teams_detail") or [])
+    leaderboard: list[dict[str, Any]] = list(sfa_data.get("sale_teams_leaderboard") or [])
+    if not focused_teams:
+        return None
+
+    # Build shared teams leaderboard sheet
+    sheets: list[dict[str, Any]] = []
+    if len(focused_teams) == 1:
+        team = focused_teams[0]
+        team_name = str(team.get("sale_team_name") or "Team SFA")
+        req_month = team.get("requested_month")
+        members: list[dict[str, Any]] = list(team.get("members_detail") or [])
+        monthly_totals: list[dict[str, Any]] = list(team.get("monthly_totals") or [])
+
+        # Pick requested month if present in team monthly totals, otherwise all-time totals
+        selected_period = None
+        if req_month:
+            selected_period = next(
+                (m for m in monthly_totals if str(m.get("month")) == str(req_month)),
+                None,
+            )
+        base_totals = selected_period or dict(team.get("all_time_totals") or {})
+        period_label = (
+            _fmt_month_label(str(req_month))
+            if selected_period is not None and req_month
+            else "Lũy kế toàn kỳ"
+        )
+
+        net_rev = _num(base_totals.get("net_recognized_revenue_vnd"))
+        gmv = _num(base_totals.get("gross_order_value_vnd"))
+        cash = _num(base_totals.get("collected_cash_vnd"))
+        commission = _num(base_totals.get("commission_vnd"))
+        recog_orders = int(_num(base_totals.get("recognized_orders")))
+        created_orders = int(_num(base_totals.get("active_created_orders")))
+        returned = _num(base_totals.get("returned_amount_vnd"))
+
+        kpi_grid = {
+            "kind": "kpi_grid",
+            "title": f"Số bán {team_name} (SFA) · {period_label}",
+            "subtitle": (
+                f"Leader: {team.get('leader_name') or '—'} · "
+                f"{len(members)} thành viên bán hàng"
+            ),
+            "source_system": "SFA",
+            "metrics": [
+                {
+                    "id": "sfa_team_net_rev",
+                    "label": "DT thuần ghi nhận",
+                    "value_formatted": _fmt_vnd_compact(net_rev),
+                    "value_raw": round(net_rev),
+                    "delta_text": None,
+                    "delta_direction": "flat",
+                    "delta_tone": "neutral",
+                    "caption": f"{_fmt_vn_number(recog_orders)} đơn ghi nhận · Trả: {_fmt_vnd_compact(returned)}",
+                },
+                {
+                    "id": "sfa_team_gmv",
+                    "label": "Giá trị đơn bán (GMV)",
+                    "value_formatted": _fmt_vnd_compact(gmv),
+                    "value_raw": round(gmv),
+                    "delta_text": None,
+                    "delta_direction": "flat",
+                    "delta_tone": "neutral",
+                    "caption": f"{_fmt_vn_number(created_orders)} đơn tạo mới",
+                },
+                {
+                    "id": "sfa_team_cash",
+                    "label": "Tiền thực thu",
+                    "value_formatted": _fmt_vnd_compact(cash),
+                    "value_raw": round(cash),
+                    "delta_text": None,
+                    "delta_direction": "flat",
+                    "delta_tone": "neutral",
+                    "caption": f"Tỷ lệ thu đơn ghi nhận: {base_totals.get('collection_rate_pct', 0)}%",
+                },
+                {
+                    "id": "sfa_team_commission",
+                    "label": "Hoa hồng ghi nhận",
+                    "value_formatted": _fmt_vnd_compact(commission),
+                    "value_raw": round(commission),
+                    "delta_text": None,
+                    "delta_direction": "flat",
+                    "delta_tone": "neutral",
+                    "caption": f"{_fmt_vn_number(int(_num(base_totals.get('units_sold'))))} SP đã bán",
+                },
+            ],
+        }
+
+        # Member comparison chart (in Triệu VNĐ for readability on mobile)
+        chart = None
+        if members:
+            m_labels: list[str] = []
+            m_net: list[float] = []
+            m_gmv: list[float] = []
+            m_cash: list[float] = []
+            for mem in members[:8]:
+                m_labels.append(str(mem.get("member_name") or "NV"))
+                if selected_period is not None and req_month:
+                    m_row = next(
+                        (
+                            r
+                            for r in (mem.get("monthly_breakdown") or [])
+                            if str(r.get("m") or r.get("month")) == str(req_month)
+                        ),
+                        {},
+                    )
+                    m_net.append(
+                        round(_num(m_row.get("net_rev") or m_row.get("net_rev_vnd")) / 1e6, 1)
+                    )
+                    m_gmv.append(
+                        round(_num(m_row.get("gmv") or m_row.get("gmv_vnd")) / 1e6, 1)
+                    )
+                    m_cash.append(
+                        round(_num(m_row.get("cash") or m_row.get("cash_vnd")) / 1e6, 1)
+                    )
+                else:
+                    at = dict(mem.get("all_time") or {})
+                    m_net.append(round(_num(at.get("net_recognized_revenue_vnd")) / 1e6, 1))
+                    m_gmv.append(round(_num(at.get("gross_order_value_vnd")) / 1e6, 1))
+                    m_cash.append(round(_num(at.get("collected_cash_vnd")) / 1e6, 1))
+            chart = {
+                "kind": "inline_chart",
+                "chart_id": f"sfa_team_members_{re.sub(r'[^a-z0-9]+', '_', team_name.lower())[:24]}",
+                "title": f"Đóng góp theo thành viên · {team_name} ({period_label})",
+                "subtitle": "Đơn vị: Triệu VNĐ · Đối soát trực tiếp từ Picare SFA",
+                "chart_type": "bar",
+                "switchable_types": ["bar", "line"],
+                "unit": "tr ₫",
+                "value_format": "vnd_million",
+                "source_system": "SFA",
+                "labels": m_labels,
+                "datasets": [
+                    {"label": "DT thuần ghi nhận", "data": m_net, "color": "#2563EB"},
+                    {"label": "Giá trị đơn bán", "data": m_gmv, "color": "#10B981"},
+                    {"label": "Tiền thực thu", "data": m_cash, "color": "#F59E0B"},
+                ],
+                "footnote": f"Gồm toàn bộ {len(members)} thành viên trong {team_name}.",
+            }
+
+        sheets.append(
+            {
+                "name": "Thanh_Vien_Team",
+                "columns": [
+                    "Thành viên",
+                    "Vai trò",
+                    "Đơn ghi nhận",
+                    "DT thuần ghi nhận (VNĐ)",
+                    "Giá trị đơn bán (VNĐ)",
+                    "Tiền thực thu (VNĐ)",
+                    "Hoa hồng (VNĐ)",
+                    "Tỷ trọng (%)",
+                ],
+                "rows": [
+                    [
+                        str(m.get("member_name", "")),
+                        str(m.get("role_in_team", "")),
+                        int(_num((m.get("all_time") or {}).get("recognized_orders"))),
+                        round(_num((m.get("all_time") or {}).get("net_recognized_revenue_vnd"))),
+                        round(_num((m.get("all_time") or {}).get("gross_order_value_vnd"))),
+                        round(_num((m.get("all_time") or {}).get("collected_cash_vnd"))),
+                        round(_num((m.get("all_time") or {}).get("commission_vnd"))),
+                        float(m.get("share_of_team_net_rev_pct") or 0),
+                    ]
+                    for m in members
+                ],
+            }
+        )
+        if monthly_totals:
+            sheets.append(
+                {
+                    "name": "Team_Theo_Thang",
+                    "columns": [
+                        "Tháng",
+                        "Đơn ghi nhận",
+                        "DT thuần ghi nhận (VNĐ)",
+                        "Giá trị đơn bán (VNĐ)",
+                        "Tiền thực thu (VNĐ)",
+                        "Hoa hồng (VNĐ)",
+                    ],
+                    "rows": [
+                        [
+                            str(r.get("month", "")),
+                            int(_num(r.get("recognized_orders"))),
+                            round(_num(r.get("net_recognized_revenue_vnd"))),
+                            round(_num(r.get("gross_order_value_vnd"))),
+                            round(_num(r.get("collected_cash_vnd"))),
+                            round(_num(r.get("commission_vnd"))),
+                        ]
+                        for r in monthly_totals
+                    ],
+                }
+            )
+        top_cust = list(team.get("top_customers") or [])
+        if top_cust:
+            sheets.append(
+                {
+                    "name": "Top_Khach_Hang_Team",
+                    "columns": ["Khách hàng", "Phụ trách", "Số đơn", "Giá trị đơn bán (VNĐ)"],
+                    "rows": [
+                        [
+                            str(c.get("customer_name", "")),
+                            str(c.get("owner", "")),
+                            int(_num(c.get("orders"))),
+                            round(_num(c.get("gmv_vnd"))),
+                        ]
+                        for c in top_cust
+                    ],
+                }
+            )
+        return kpi_grid, chart, sheets
+
+    # 2+ focused teams -> direct team comparison chart
+    labels = [str(t.get("sale_team_name", "")) for t in focused_teams]
+    net_data = [
+        round(_num((t.get("all_time_totals") or {}).get("net_recognized_revenue_vnd")) / 1e6, 1)
+        for t in focused_teams
+    ]
+    gmv_data = [
+        round(_num((t.get("all_time_totals") or {}).get("gross_order_value_vnd")) / 1e6, 1)
+        for t in focused_teams
+    ]
+    chart = {
+        "kind": "inline_chart",
+        "chart_id": "sfa_focused_teams_comparison",
+        "title": "So sánh số bán các Team SFA",
+        "subtitle": "Đơn vị: Triệu VNĐ · Lũy kế toàn kỳ",
+        "chart_type": "bar",
+        "switchable_types": ["bar", "line"],
+        "unit": "tr ₫",
+        "value_format": "vnd_million",
+        "source_system": "SFA",
+        "labels": labels,
+        "datasets": [
+            {"label": "DT thuần ghi nhận", "data": net_data, "color": "#2563EB"},
+            {"label": "Giá trị đơn bán", "data": gmv_data, "color": "#10B981"},
+        ],
+        "footnote": None,
+    }
+    if leaderboard:
+        sheets.append(
+            {
+                "name": "SFA_Cac_Team",
+                "columns": [
+                    "Team",
+                    "Leader",
+                    "Đơn ghi nhận",
+                    "DT thuần ghi nhận (VNĐ)",
+                    "Giá trị đơn bán (VNĐ)",
+                    "Tiền thực thu (VNĐ)",
+                ],
+                "rows": [
+                    [
+                        str(r.get("sale_team_name") or r.get("team") or ""),
+                        str(r.get("leader", "")),
+                        int(_num(r.get("total_orders") or r.get("orders"))),
+                        round(_num(r.get("total_net_rev_vnd") or r.get("net_rev_vnd"))),
+                        round(_num(r.get("total_gmv_vnd") or r.get("gmv_vnd"))),
+                        round(_num(r.get("total_cash_vnd") or r.get("cash_vnd"))),
+                    ]
+                    for r in leaderboard
+                ],
+            }
+        )
+    return None, chart, sheets
+
+
 def _build_sfa_visuals(
     message: str,
     sfa_data: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]]]:
+    focused_bundle = _build_sfa_focused_team_visuals(message, sfa_data)
+    if focused_bundle is not None:
+        return focused_bundle
+
     monthly: list[dict[str, Any]] = list(sfa_data.get("monthly_kpis") or [])
     if not monthly:
         return None, None, []
@@ -1959,10 +2234,32 @@ def build_enterprise_visual_bundle(
         )
     )
     asks_oms = any(w in lowered for w in ("oms", "shopee", "tiktok", "gian hàng", "sàn", "ecom", "đa kênh", "da kenh"))
-    asks_explicit_sfa = any(w in lowered for w in ("sfa", "b2b", "đa kênh", "da kenh"))
+    asks_explicit_sfa = any(
+        w in lowered
+        for w in (
+            "sfa",
+            "b2b",
+            "đa kênh",
+            "da kenh",
+            "số bán",
+            "so ban",
+            "team chị",
+            "team chi",
+            "team sale",
+            "team b2b",
+            "chị cúc",
+            "chi cuc",
+            "chị diễm",
+            "chi diem",
+            "chị thúy",
+            "chi thuy",
+            "chị hằng",
+            "chi hang",
+        )
+    )
     asks_sfa = asks_explicit_sfa or any(
         w in lowered
-        for w in ("sales", "doanh thu", "doanh số", "doanh so", "kinh doanh")
+        for w in ("sales", "doanh thu", "doanh số", "doanh so", "kinh doanh", "hoa hồng", "hoa hong")
     )
 
     # Case 1: Combined Executive Overview (both SFA + OMS succeeded & user asked multi-channel/overview)

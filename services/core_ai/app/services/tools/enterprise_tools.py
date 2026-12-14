@@ -19,6 +19,10 @@ from app.models.audit import AiToolAuditLog
 from app.services.eq_and_milestones import detect_empathy_intent
 from app.services.llm.base import ChatMessageInput
 from app.services.llm.decision_router import TurnDecisionResult
+from app.services.tools.sfa_team_sales import (
+    fetch_sfa_team_and_member_analytics,
+    resolve_sfa_focus_bucket,
+)
 from app.services.tools.supply_chain_bridge import (
     run_cross_channel_supply_demand,
     run_upgraded_wms_warehouse_stock,
@@ -277,6 +281,63 @@ _SKU_CODE_RE = re.compile(r"\b([A-Z]{3,5}[0-9]{3,6}(?:-[A-Z0-9]{1,3})?)\b")
 _NON_SKU_COSMETIC_CODES: frozenset[str] = frozenset({"SPF100", "UVB300", "UVA400"})
 
 
+_SFA_TEAM_OR_MEMBER_CUES: tuple[str, ...] = (
+    "số bán",
+    "so ban",
+    "team chị",
+    "team chi",
+    "team sale",
+    "team b2b",
+    "team denti",
+    "team khách",
+    "team khach",
+    "team long châu",
+    "team long chau",
+    "chị cúc",
+    "chi cuc",
+    "thu cúc",
+    "thu cuc",
+    "trường an",
+    "truong an",
+    "lê thị thu",
+    "le thi thu",
+    "chị diễm",
+    "chi diem",
+    "lê diễm",
+    "le diem",
+    "võ văn tâm",
+    "vo van tam",
+    "lương bích hạnh",
+    "luong bich hanh",
+    "chị thúy",
+    "chi thuy",
+    "chị thuý",
+    "thanh thúy",
+    "thanh thuy",
+    "quế chi",
+    "que chi",
+    "thúy kiều",
+    "thuy kieu",
+    "chị hằng",
+    "chi hang",
+    "trịnh hằng",
+    "trinh hang",
+    "hoài nam",
+    "hoai nam",
+    "thanh nga",
+    "hoa hồng sale",
+    "hoa hong sale",
+    "doanh số sale",
+    "doanh so sale",
+    "doanh số team",
+    "doanh so team",
+    "thành viên team",
+    "thanh vien team",
+    "các team sfa",
+    "cac team sfa",
+)
+
+
 def _extract_sku_code(text_lower: str) -> str | None:
     upper_text = text_lower.upper()
     for match in _SKU_CODE_RE.finditer(upper_text):
@@ -385,6 +446,7 @@ def select_enterprise_tools(
             "xa hang",
             "vận đơn",
             "van don",
+            *_SFA_TEAM_OR_MEMBER_CUES,
         )
     )
     explicit_system = explicit_internal_db or any(
@@ -513,7 +575,15 @@ def select_enterprise_tools(
                 add("oms_catalog_and_stock")
         if any(
             w in text_scope
-            for w in ("sfa", "b2b", "đội sales", "doi sales", "long châu", "long chau")
+            for w in (
+                "sfa",
+                "b2b",
+                "đội sales",
+                "doi sales",
+                "long châu",
+                "long chau",
+                *_SFA_TEAM_OR_MEMBER_CUES,
+            )
         ):
             add("sfa_b2b_sales")
         if any(
@@ -753,6 +823,8 @@ def select_enterprise_tools(
                 "doanh thu",
                 "doanh số",
                 "doanh so",
+                "số bán",
+                "so ban",
                 "đơn hàng",
                 "don hang",
                 "giá trị đơn bán",
@@ -776,7 +848,7 @@ def select_enterprise_tools(
             )
         ):
             sfa_only_scope = any(
-                tok in text_scope for tok in ("sfa", "b2b")
+                tok in text_scope for tok in ("sfa", "b2b", *_SFA_TEAM_OR_MEMBER_CUES)
             ) and not any(
                 tok in text_scope
                 for tok in (
@@ -791,6 +863,21 @@ def select_enterprise_tools(
                     "toan cong ty",
                     "so sánh kênh",
                     "so sanh kenh",
+                )
+            )
+            wants_office_finance = any(
+                tok in text_scope
+                for tok in (
+                    "office",
+                    "ngân sách",
+                    "ngan sach",
+                    "budget",
+                    "chi phí",
+                    "chi phi",
+                    "tồn quỹ",
+                    "ton quy",
+                    "tiền mặt",
+                    "tien mat",
                 )
             )
             oms_only_scope = any(
@@ -815,11 +902,13 @@ def select_enterprise_tools(
                     "so sanh kenh",
                 )
             )
+            is_sfa_team_focus = any(tok in text_scope for tok in _SFA_TEAM_OR_MEMBER_CUES)
             if not sfa_only_scope:
                 add("oms_orders_and_finance")
             if not oms_only_scope:
                 add("sfa_b2b_sales")
-                add("office_revenue_and_budgets")
+                if not is_sfa_team_focus or wants_office_finance:
+                    add("office_revenue_and_budgets")
 
         if "office" in text_scope and not chosen:
             add("office_revenue_and_budgets")
@@ -970,9 +1059,53 @@ def select_enterprise_tools(
             if name in {"wms_warehouse_stock", "cross_channel_supply_demand", "office_org_and_approvals"}
         ]
 
+    # Prune redundant non-SFA tools added by Decision 1 on pure SFA team/member queries
+    # so `sfa_b2b_sales` receives full snapshot budget without truncating any team member!
+    if (
+        "sfa_b2b_sales" in chosen
+        and any(tok in lowered for tok in _SFA_TEAM_OR_MEMBER_CUES)
+        and not any(
+            w in lowered
+            for w in (
+                "oms",
+                "ecom",
+                "shopee",
+                "tiktok",
+                "haravan",
+                "gian hàng",
+                "gian hang",
+                "tồn kho",
+                "ton kho",
+                "wms",
+                "ngân sách",
+                "ngan sach",
+                "budget",
+                "chi phí",
+                "chi phi",
+                "tồn quỹ",
+                "ton quy",
+                "phòng ban",
+                "phong ban",
+                "headcount",
+                "toàn công ty",
+                "toan cong ty",
+            )
+        )
+    ):
+        chosen = ["sfa_b2b_sales"]
+
+    focus_text = message
+    if (
+        recent_context
+        and len(lowered) <= 120
+        and not any(cue in lowered for cue in _SFA_TEAM_OR_MEMBER_CUES)
+        and any(cue in recent_context for cue in _SFA_TEAM_OR_MEMBER_CUES)
+    ):
+        focus_text = f"{message} | context: {recent_context[-240:]}"
+
     # Allow up to 5 parallel tools (all execute concurrently in ~40ms)
     return [
-        EnterpriseToolPlan(spec=TOOL_SPECS[name], keyword=keyword, focus_query=message)
+        EnterpriseToolPlan(spec=TOOL_SPECS[name], keyword=keyword, focus_query=focus_text)
         for name in chosen[:5]
     ]
 
@@ -1102,7 +1235,10 @@ async def _run_oms_orders_and_finance(dbs: ExternalDbRegistry) -> tuple[dict[str
     return payload, summary
 
 
-async def _run_sfa_b2b_sales(dbs: ExternalDbRegistry) -> tuple[dict[str, Any], str]:
+async def _run_sfa_b2b_sales(
+    dbs: ExternalDbRegistry,
+    focus_query: str | None = None,
+) -> tuple[dict[str, Any], str]:
     status_task = dbs.query_rows(
         "sfa",
         """
@@ -1236,55 +1372,72 @@ async def _run_sfa_b2b_sales(dbs: ExternalDbRegistry) -> tuple[dict[str, Any], s
             (SELECT COUNT(*) FROM promotions) AS total_promotions
         """,
     )
-    teams_task = dbs.query_rows(
-        "sfa",
-        "SELECT sale_team_name, status FROM sale_team ORDER BY sale_team_name LIMIT 15",
+    team_analytics_task = fetch_sfa_team_and_member_analytics(
+        dbs, focus_query=focus_query
     )
 
-    by_status, monthly_kpis, booking_lag, top_products, meta_rows, teams = await asyncio.gather(
+    (
+        by_status,
+        monthly_kpis,
+        booking_lag,
+        top_products,
+        meta_rows,
+        team_analytics,
+    ) = await asyncio.gather(
         status_task,
         monthly_kpis_task,
         booking_lag_task,
         top_products_task,
         meta_task,
-        teams_task,
+        team_analytics_task,
     )
-    payload = {
-        "database": "picare_saleforce_db_local (SFA)",
-        "metric_definitions": {
-            "net_recognized_revenue_vnd": (
-                "DOANH THU THUẦN GHI NHẬN (CHUẨN CHÍNH THỨC KẾ TOÁN / OFFICE FINANCE): "
-                "recognized_revenue_vnd - returned_amount_vnd. Ghi nhận theo "
-                "sale_tracking.booking_date khi đơn đạt trạng thái COMPLETED, INDEPENDENT_SALE "
-                "hoặc SHIPPED công nợ (CREDIT), trừ hàng trả đã nhập kho "
-                "(WAREHOUSE_RECEIVED theo received_at)."
-            ),
-            "recognized_revenue_vnd": (
-                "DOANH THU GHI NHẬN (SFA Dashboard thẻ Doanh thu, trước trừ hàng trả): "
-                "tổng sale_tracking.recognized_revenue_amount theo booking_date, đơn không hủy."
-            ),
-            "gross_order_value_vnd": (
-                "GIÁ TRỊ ĐƠN BÁN (GMV / Sản lượng lên đơn mới — KHÔNG PHẢI DOANH THU GHI NHẬN): "
-                "tổng order.total_amount các đơn không hủy theo ngày tạo đơn order.createdAt "
-                "(giờ VN). Dùng để đo sức bán / lượng chốt đơn mới của đội Sales trong tháng, "
-                "không bị méo bởi độ trễ ghi nhận."
-            ),
-            "collected_cash_vnd": (
-                "TIỀN THỰC THU (Dòng tiền về): tổng payment_transaction.amount (COLLECTION) "
-                "theo ngày thu tiền occurred_at."
-            ),
-        },
-        "summary": meta_rows[0] if meta_rows else {},
-        "monthly_kpis": monthly_kpis,
-        "booking_lag_breakdown": booking_lag,
-        "orders_by_status": by_status,
-        "top_b2b_products": top_products,
-        "sale_teams": teams,
+    focused_teams = list(team_analytics.get("focused_teams_detail") or [])
+    teams_leaderboard = list(team_analytics.get("sale_teams_leaderboard") or [])
+    all_members = list(team_analytics.get("all_members_summary") or [])
+
+    compact_defs = {
+        "net_recognized_revenue_vnd": (
+            "DOANH THU THUẦN GHI NHẬN (CHUẨN CHÍNH THỨC): recognized_revenue_vnd - returned_amount_vnd "
+            "theo sale_tracking.booking_date (đơn không hủy)."
+        ),
+        "gross_order_value_vnd": (
+            "GIÁ TRỊ ĐƠN BÁN (GMV / Sức bán lên đơn mới): tổng order.total_amount theo ngày tạo đơn (giờ VN)."
+        ),
+        "collected_cash_vnd": (
+            "TIỀN THỰC THU: tổng payment_transaction.amount (COLLECTION) theo ngày thu tiền occurred_at."
+        ),
     }
-    summary = (
-        f"{len(monthly_kpis)} tháng KPI chuẩn SFA (Doanh thu ghi nhận + Giá trị đơn bán + "
-        f"Thực thu), {len(top_products)} SP chủ lực"
-    )
+
+    if focused_teams:
+        # Place focused team(s) + member-by-member breakdown FIRST so zero details are ever truncated!
+        payload: dict[str, Any] = {
+            "database": "picare_saleforce_db_local (SFA)",
+            "metric_definitions": compact_defs,
+            "focused_teams_detail": focused_teams,
+            "sale_teams_leaderboard": teams_leaderboard,
+            "monthly_kpis": monthly_kpis[:4],
+        }
+        names_label = ", ".join(t["sale_team_name"] for t in focused_teams[:2])
+        total_focus_members = sum(len(t.get("members_detail") or []) for t in focused_teams)
+        summary = (
+            f"Chi tiết {names_label} ({total_focus_members} thành viên) & {len(teams_leaderboard)} team SFA"
+        )
+    else:
+        payload = {
+            "database": "picare_saleforce_db_local (SFA)",
+            "metric_definitions": compact_defs,
+            "summary": meta_rows[0] if meta_rows else {},
+            "monthly_kpis": monthly_kpis[:6],
+            "sale_teams_leaderboard": teams_leaderboard,
+            "all_members_summary": all_members,
+            "booking_lag_breakdown": booking_lag[:8],
+            "orders_by_status": by_status,
+            "top_b2b_products": top_products[:10],
+        }
+        summary = (
+            f"{len(monthly_kpis)} tháng KPI chuẩn SFA, {len(teams_leaderboard)} team & "
+            f"{len(all_members)} thành viên sales"
+        )
     return payload, summary
 
 
@@ -1658,7 +1811,7 @@ async def _execute_single_tool(
         if spec.name == "oms_orders_and_finance":
             return await _run_oms_orders_and_finance(dbs)
         if spec.name == "sfa_b2b_sales":
-            return await _run_sfa_b2b_sales(dbs)
+            return await _run_sfa_b2b_sales(dbs, plan.focus_query)
         if spec.name == "wms_warehouse_stock":
             return await _run_wms_warehouse_stock(
                 dbs, plan.keyword, effective_role, plan.focus_query
@@ -1678,9 +1831,14 @@ async def _execute_single_tool(
 
     try:
         cache = get_tool_swr_cache()
+        focus_bucket = (
+            resolve_sfa_focus_bucket(plan.focus_query)
+            if spec.name == "sfa_b2b_sales"
+            else _normalize_focus_bucket(plan.focus_query)
+        )
         scope_parts: dict[str, Any] = {
             "kw": (plan.keyword or "").strip().lower(),
-            "focus": _normalize_focus_bucket(plan.focus_query),
+            "focus": focus_bucket,
         }
         if redis is None:
             # Scope in-memory fallback to registry instance so isolated test fakes never collide
@@ -1804,7 +1962,7 @@ def format_enterprise_snapshot(results: list[EnterpriseToolExecution]) -> str:
         if res.status == "success" and res.data:
             serialized = json.dumps(res.data, ensure_ascii=False, separators=(",", ":"))
             fair_cap = remaining_budget // remaining_success
-            cap = min(6_500, max(1_200, fair_cap))
+            cap = min(10_500, max(1_800, fair_cap))
             if len(serialized) > cap:
                 serialized = serialized[:cap] + "...(truncated)"
             remaining_budget = max(0, remaining_budget - len(serialized))
