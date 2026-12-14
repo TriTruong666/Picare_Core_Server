@@ -261,7 +261,8 @@ def _check_terms(
     must_include: list[str],
     must_not_include: list[str],
 ) -> tuple[bool, list[str], list[str]]:
-    norm_answer = normalize_nfc(answer).lower()
+    nfc_answer = normalize_nfc(answer)
+    norm_answer = nfc_answer.lower()
     missing_terms: list[str] = []
     forbidden_hits: list[str] = []
 
@@ -271,10 +272,18 @@ def _check_terms(
             missing_terms.append(term)
 
     for term in must_not_include:
-        cleaned = normalize_nfc(term).strip().lower()
+        raw_cleaned = normalize_nfc(term).strip()
+        cleaned = raw_cleaned.lower()
         if not cleaned:
             continue
-        if len(cleaned) <= 5 and cleaned.isalpha():
+        # Preserve case sensitivity for deliberate camelCase typo guards like "PiNote" (vs valid "Pinote")
+        has_internal_upper = any(ch.isupper() for ch in raw_cleaned[1:]) and any(
+            ch.islower() for ch in raw_cleaned
+        )
+        if has_internal_upper:
+            if raw_cleaned in nfc_answer:
+                forbidden_hits.append(term)
+        elif len(cleaned) <= 5 and cleaned.isalpha():
             if re.search(rf"(?<!\w){re.escape(cleaned)}(?!\w)", norm_answer):
                 forbidden_hits.append(term)
         elif cleaned in norm_answer:

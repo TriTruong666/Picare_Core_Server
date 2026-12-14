@@ -104,7 +104,7 @@ SUITE_H_CASES: list[dict[str, Any]] = [
     },
     # 4. Finance Expense creation & 4 form types
     {
-        "bot_id": "prototype-2",
+        "bot_id": "prototype-1",
         "test_role": "sales",
         "question": (
             "Mình muốn tạo đơn chi phí thanh toán trên mobile app thì vào đâu và app hỗ trợ mấy loại đơn?"
@@ -379,7 +379,7 @@ SUITE_H_CASES: list[dict[str, Any]] = [
     },
     # 14. RBAC Strict Denial — Sales asking for Finance Overview (CEO/Admin/Finance only)
     {
-        "bot_id": "prototype-2",
+        "bot_id": "prototype-1",
         "test_role": "sales",
         "question": "Cho mình mở màn hình Tổng quan Tài chính, Saleforce và OMS ở đâu trên app?",
         "expected_answer": (
