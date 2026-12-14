@@ -195,7 +195,8 @@ class PushNotificationService {
       return existingByToken;
     }
 
-    // Vô hiệu hóa token cũ cùng (userId, deviceId, platform, tokenType) để tránh gửi trùng 2 lần tới cùng 1 máy
+    // Vô hiệu hóa token cùng thiết bị trước khi gắn token mới (tránh trùng expo + apns trên cùng 1 máy iOS,
+    // nhưng luôn giữ nguyên kênh apns_voip độc lập).
     await UserPushToken.update(
       { isActive: false },
       {
@@ -203,7 +204,10 @@ class PushNotificationService {
           userId,
           deviceId: cleanDeviceId,
           platform: cleanPlatform,
-          tokenType: resolvedType,
+          tokenType:
+            resolvedType === "apns_voip"
+              ? "apns_voip"
+              : { [Op.in]: ["expo", "apns", "fcm"] },
           isActive: true,
         },
       },
@@ -528,7 +532,7 @@ class PushNotificationService {
           isActive: true,
           tokenType: { [Op.ne]: "apns_voip" },
         },
-        attributes: ["id", "userId", "platform", "tokenType", "token"],
+        attributes: ["id", "userId", "platform", "tokenType", "token", "appBundleId"],
       });
 
       if (tokens.length === 0) return;
@@ -576,6 +580,23 @@ class PushNotificationService {
           ? "Bạn có tin nhắn mới"
           : defaultBody;
 
+        const chatData = {
+          domain: "chat",
+          conversationId: publicConvId,
+          threadId,
+          senderId: String(senderId || ""),
+          senderName,
+          isGroup: isGroup ? "1" : "0",
+          groupName: groupName || "",
+          messageId: String(message.id || ""),
+          hidePreview: userDecision.hidePreview ? "1" : "0",
+        };
+        const resolvedSound = userDecision.soundEnabled
+          ? row.platform === "ios"
+            ? "chat_notification_sound_mobile.wav"
+            : "default"
+          : undefined;
+
         if (row.tokenType === "expo") {
           expoMessages.push({
             tokenId: row.id,
@@ -584,35 +605,32 @@ class PushNotificationService {
               title: senderName,
               ...(groupName ? { subtitle: groupName } : {}),
               body: resolvedBody,
-              ...(userDecision.soundEnabled
-                ? {
-                    sound:
-                      row.platform === "ios"
-                        ? "chat_notification_sound_mobile.wav"
-                        : "default",
-                  }
-                : {}),
+              ...(resolvedSound ? { sound: resolvedSound } : {}),
               channelId: userDecision.soundEnabled
                 ? "picare_chat_messages_v2"
                 : "picare_chat_silent_v2",
               categoryId: "PICARE_CHAT_MESSAGE",
               priority: "high",
               mutableContent: true,
-              data: {
-                domain: "chat",
-                conversationId: publicConvId,
-                threadId,
-                senderId: String(senderId || ""),
-                senderName,
-                isGroup: isGroup ? "1" : "0",
-                groupName: groupName || "",
-                messageId: String(message.id || ""),
-                hidePreview: userDecision.hidePreview ? "1" : "0",
-              },
+              data: chatData,
             },
           });
         } else if (row.tokenType === "apns") {
-          directApnsTokens.push(row);
+          directApnsTokens.push({
+            tokenId: row.id,
+            token: row.token,
+            appBundleId: row.appBundleId || "vn.picare.office",
+            title: senderName,
+            ...(groupName ? { subtitle: groupName } : {}),
+            body: resolvedBody,
+            ...(resolvedSound ? { sound: resolvedSound } : {}),
+            categoryId: "PICARE_CHAT_MESSAGE",
+            threadId,
+            interruptionLevel: "active",
+            priority: "high",
+            mutableContent: true,
+            data: chatData,
+          });
         } else if (row.tokenType === "fcm") {
           directFcmTokens.push(row);
         }
@@ -622,12 +640,10 @@ class PushNotificationService {
         await this.sendExpoPushBatch(expoMessages);
       }
 
-      // Direct APNs (.p8) / FCM v1 transport hooks (completed in Phase 2 once Apple/Firebase credentials are installed)
-      if (directApnsTokens.length > 0 && !process.env.APNS_KEY_P8) {
-        console.log(
-          `[PUSH]: Skipping ${directApnsTokens.length} direct APNs token(s) — Phase 2 APNS_KEY_P8 not configured yet.`,
-        );
+      if (directApnsTokens.length > 0) {
+        await this.sendDirectApnsAlertBatch(directApnsTokens);
       }
+
       if (directFcmTokens.length > 0 && !process.env.FCM_SERVICE_ACCOUNT_JSON) {
         console.log(
           `[PUSH]: Skipping ${directFcmTokens.length} direct FCM token(s) — Phase 2 FCM_SERVICE_ACCOUNT_JSON not configured yet.`,
@@ -681,7 +697,7 @@ class PushNotificationService {
           isActive: true,
           tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
         },
-        attributes: ["id", "userId", "platform", "tokenType", "token"],
+        attributes: ["id", "userId", "platform", "tokenType", "token", "appBundleId"],
       });
       if (tokens.length === 0) return;
 
@@ -703,6 +719,7 @@ class PushNotificationService {
       const pushBody = formatNotificationBody(metaParts.join(" - "));
       const threadId = `picare:meeting:${meetingId}`;
       const expoMessages = [];
+      const directApnsMessages = [];
 
       for (const row of tokens) {
         if (
@@ -717,22 +734,33 @@ class PushNotificationService {
           }
         }
 
+        const playSound = soundByUser.get(String(row.userId)) !== false;
+        const resolvedSound = playSound
+          ? row.platform === "ios"
+            ? "chat_notification_sound_mobile.wav"
+            : "default"
+          : undefined;
+        const inviteData = {
+          domain: "meeting",
+          type: "MEETING_INVITED",
+          priority: "urgent",
+          meetingId: String(meetingId),
+          meetingCode: String(meetingCode || ""),
+          timeRange: String(timeRange || ""),
+          participantCount: String(activeCount),
+          inviterName: String(inviterName || ""),
+          inviterAvatarUrl: inviterAvatarUrl ? String(inviterAvatarUrl) : "",
+          threadId,
+        };
+
         if (row.tokenType === "expo") {
-          const playSound = soundByUser.get(String(row.userId)) !== false;
           expoMessages.push({
             tokenId: row.id,
             payload: {
               to: row.token,
               title: pushTitle,
               body: pushBody,
-              ...(playSound
-                ? {
-                    sound:
-                      row.platform === "ios"
-                        ? "chat_notification_sound_mobile.wav"
-                        : "default",
-                  }
-                : {}),
+              ...(resolvedSound ? { sound: resolvedSound } : {}),
               channelId: playSound
                 ? "picare_meeting_invites_v1"
                 : "picare_chat_silent_v2",
@@ -740,25 +768,32 @@ class PushNotificationService {
               priority: "high",
               interruptionLevel: "time-sensitive",
               mutableContent: true,
-              data: {
-                domain: "meeting",
-                type: "MEETING_INVITED",
-                priority: "urgent",
-                meetingId: String(meetingId),
-                meetingCode: String(meetingCode || ""),
-                timeRange: String(timeRange || ""),
-                participantCount: String(activeCount),
-                inviterName: String(inviterName || ""),
-                inviterAvatarUrl: inviterAvatarUrl ? String(inviterAvatarUrl) : "",
-                threadId,
-              },
+              data: inviteData,
             },
+          });
+        } else if (row.tokenType === "apns") {
+          directApnsMessages.push({
+            tokenId: row.id,
+            token: row.token,
+            appBundleId: row.appBundleId || "vn.picare.office",
+            title: pushTitle,
+            body: pushBody,
+            ...(resolvedSound ? { sound: resolvedSound } : {}),
+            categoryId: "PICARE_MEETING_INVITE",
+            threadId,
+            interruptionLevel: "time-sensitive",
+            priority: "high",
+            mutableContent: true,
+            data: inviteData,
           });
         }
       }
 
       if (expoMessages.length > 0) {
         await this.sendExpoPushBatch(expoMessages);
+      }
+      if (directApnsMessages.length > 0) {
+        await this.sendDirectApnsAlertBatch(directApnsMessages);
       }
     } catch (error) {
       console.error("[MEETING_PUSH_DISPATCH_ERROR]:", error?.message || error);
@@ -803,7 +838,7 @@ class PushNotificationService {
           isActive: true,
           tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
         },
-        attributes: ["id", "userId", "platform", "tokenType", "token"],
+        attributes: ["id", "userId", "platform", "tokenType", "token", "appBundleId"],
       });
       if (tokens.length === 0) return;
 
@@ -821,6 +856,7 @@ class PushNotificationService {
       );
       const threadId = `picare:meeting:${meetingId}`;
       const expoMessages = [];
+      const directApnsMessages = [];
 
       for (const row of tokens) {
         if (
@@ -835,49 +871,69 @@ class PushNotificationService {
           }
         }
 
+        const playSound = soundByUser.get(String(row.userId)) !== false;
+        const resolvedSound = playSound
+          ? row.platform === "ios"
+            ? "chat_notification_sound_mobile.wav"
+            : "default"
+          : undefined;
+        const subtitleText =
+          meetingCode || timeRange
+            ? [meetingCode, timeRange].filter(Boolean).join(" · ")
+            : null;
+        const reminderData = {
+          domain: "meeting",
+          type: "MEETING_UPCOMING_SOON",
+          priority: "high",
+          meetingId: String(meetingId),
+          meetingCode: String(meetingCode || ""),
+          timeRange: String(timeRange || ""),
+          minutesLeft: String(mins),
+          title: String(title || ""),
+          threadId,
+        };
+
         if (row.tokenType === "expo") {
-          const playSound = soundByUser.get(String(row.userId)) !== false;
           expoMessages.push({
             tokenId: row.id,
             payload: {
               to: row.token,
               title: pushTitle,
-              ...(meetingCode || timeRange
-                ? { subtitle: [meetingCode, timeRange].filter(Boolean).join(" · ") }
-                : {}),
+              ...(subtitleText ? { subtitle: subtitleText } : {}),
               body: pushBody,
-              ...(playSound
-                ? {
-                    sound:
-                      row.platform === "ios"
-                        ? "chat_notification_sound_mobile.wav"
-                        : "default",
-                  }
-                : {}),
+              ...(resolvedSound ? { sound: resolvedSound } : {}),
               channelId: playSound
                 ? "picare_meeting_invites_v1"
                 : "picare_chat_silent_v2",
               priority: "high",
               interruptionLevel: "time-sensitive",
               mutableContent: true,
-              data: {
-                domain: "meeting",
-                type: "MEETING_UPCOMING_SOON",
-                priority: "high",
-                meetingId: String(meetingId),
-                meetingCode: String(meetingCode || ""),
-                timeRange: String(timeRange || ""),
-                minutesLeft: String(mins),
-                title: String(title || ""),
-                threadId,
-              },
+              data: reminderData,
             },
+          });
+        } else if (row.tokenType === "apns") {
+          directApnsMessages.push({
+            tokenId: row.id,
+            token: row.token,
+            appBundleId: row.appBundleId || "vn.picare.office",
+            title: pushTitle,
+            ...(subtitleText ? { subtitle: subtitleText } : {}),
+            body: pushBody,
+            ...(resolvedSound ? { sound: resolvedSound } : {}),
+            threadId,
+            interruptionLevel: "time-sensitive",
+            priority: "high",
+            mutableContent: true,
+            data: reminderData,
           });
         }
       }
 
       if (expoMessages.length > 0) {
         await this.sendExpoPushBatch(expoMessages);
+      }
+      if (directApnsMessages.length > 0) {
+        await this.sendDirectApnsAlertBatch(directApnsMessages);
       }
     } catch (error) {
       console.error("[MEETING_REMINDER_PUSH_ERROR]:", error?.message || error);
@@ -944,7 +1000,7 @@ class PushNotificationService {
           isActive: true,
           tokenType: { [Op.in]: ["expo", "apns", "fcm"] },
         },
-        attributes: ["id", "userId", "platform", "tokenType", "token"],
+        attributes: ["id", "userId", "platform", "tokenType", "token", "appBundleId"],
       });
       if (tokens.length === 0) return { sent: 0 };
 
@@ -974,6 +1030,7 @@ class PushNotificationService {
       }
 
       const expoMessages = [];
+      const directApnsMessages = [];
       for (const row of tokens) {
         if (
           socketService &&
@@ -994,6 +1051,24 @@ class PushNotificationService {
         const resolvedBody = userDecision.hidePreview
           ? "Bạn có thông báo mới trên Picare Office"
           : formattedBody;
+        const resolvedSound = userDecision.soundEnabled
+          ? row.platform === "ios"
+            ? "chat_notification_sound_mobile.wav"
+            : "default"
+          : undefined;
+        const officeData = {
+          ...stringExtraData,
+          domain: safeDomain,
+          type: safeEventType,
+          eventType: safeEventType,
+          notificationId: String(notificationId || ""),
+          entityId: String(entityId || ""),
+          entityCode: String(entityCode || ""),
+          mobileRoute: String(mobileRoute || ""),
+          threadId: resolvedThreadId,
+          priority: String(priority || "normal"),
+          ...(avatarUrl ? { avatarUrl: String(avatarUrl) } : {}),
+        };
 
         if (row.tokenType === "expo") {
           expoMessages.push({
@@ -1003,14 +1078,7 @@ class PushNotificationService {
               title: safeTitle,
               ...(safeSubtitle ? { subtitle: safeSubtitle } : {}),
               body: resolvedBody,
-              ...(userDecision.soundEnabled
-                ? {
-                    sound:
-                      row.platform === "ios"
-                        ? "chat_notification_sound_mobile.wav"
-                        : "default",
-                  }
-                : {}),
+              ...(resolvedSound ? { sound: resolvedSound } : {}),
               channelId: !userDecision.soundEnabled
                 ? "picare_chat_silent_v2"
                 : isUrgent
@@ -1019,20 +1087,23 @@ class PushNotificationService {
               priority: isUrgent || priority === "high" ? "high" : "default",
               interruptionLevel: isUrgent ? "time-sensitive" : "active",
               mutableContent: true,
-              data: {
-                ...stringExtraData,
-                domain: safeDomain,
-                type: safeEventType,
-                eventType: safeEventType,
-                notificationId: String(notificationId || ""),
-                entityId: String(entityId || ""),
-                entityCode: String(entityCode || ""),
-                mobileRoute: String(mobileRoute || ""),
-                threadId: resolvedThreadId,
-                priority: String(priority || "normal"),
-                ...(avatarUrl ? { avatarUrl: String(avatarUrl) } : {}),
-              },
+              data: officeData,
             },
+          });
+        } else if (row.tokenType === "apns") {
+          directApnsMessages.push({
+            tokenId: row.id,
+            token: row.token,
+            appBundleId: row.appBundleId || "vn.picare.office",
+            title: safeTitle,
+            ...(safeSubtitle ? { subtitle: safeSubtitle } : {}),
+            body: resolvedBody,
+            ...(resolvedSound ? { sound: resolvedSound } : {}),
+            threadId: resolvedThreadId,
+            interruptionLevel: isUrgent ? "time-sensitive" : "active",
+            priority: isUrgent || priority === "high" ? "high" : "normal",
+            mutableContent: true,
+            data: officeData,
           });
         }
       }
@@ -1040,10 +1111,28 @@ class PushNotificationService {
       if (expoMessages.length > 0) {
         await this.sendExpoPushBatch(expoMessages);
       }
-      return { sent: expoMessages.length };
+      if (directApnsMessages.length > 0) {
+        await this.sendDirectApnsAlertBatch(directApnsMessages);
+      }
+      return { sent: expoMessages.length + directApnsMessages.length };
     } catch (error) {
       console.error("[OFFICE_PUSH_DISPATCH_ERROR]:", error?.message || error);
       return { sent: 0 };
+    }
+  }
+
+  static async sendDirectApnsAlertBatch(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    try {
+      const result = await VoipPushService.sendApnsAlertBatch(entries);
+      if (result?.invalidTokenIds?.length > 0) {
+        await UserPushToken.update(
+          { isActive: false },
+          { where: { id: { [Op.in]: result.invalidTokenIds } } },
+        ).catch(() => {});
+      }
+    } catch (err) {
+      console.warn("[APNS_PUSH]: Direct APNs batch failed:", err?.message || err);
     }
   }
 
