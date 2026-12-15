@@ -10,6 +10,15 @@ from zoneinfo import ZoneInfo
 from app.core.auth import CanonicalRole
 from app.core.external_dbs import ExternalDbRegistry
 from app.core.telemetry import get_logger
+from app.services.tools.sfa_wms_shipping import (
+    CARRIER_TRACKING_CODE_RE,
+    SFA_CLUSTER_CODE_RE,
+    SFA_ORDER_CODE_RE,
+    WMS_DELI_CODE_RE,
+    fetch_wms_shipping_map_for_sfa_orders,
+    format_carrier_label,
+    format_shipping_status,
+)
 from app.services.tools.supply_chain_bridge import (
     COMPANY_DISPLAY_NAMES,
     classify_warehouse,
@@ -32,7 +41,9 @@ EntityType = Literal[
 StatusTone = Literal["success", "warning", "danger", "info", "neutral"]
 
 # Exact code matchers grounded in live Picare DB patterns
-_SFA_CODE_RE = re.compile(r"\b(SF-[A-Z0-9]{2,6}-\d{6}-\d{4,6})\b", re.IGNORECASE)
+_SFA_CODE_RE = SFA_ORDER_CODE_RE
+_SFA_CLUSTER_RE = SFA_CLUSTER_CODE_RE
+_WMS_DELI_RE = WMS_DELI_CODE_RE
 _OFFICE_APR_RE = re.compile(r"\b(APR-[A-Z0-9]{2,6}-\d{6}-\d{4,6})\b", re.IGNORECASE)
 _WMS_TRANSFER_RE = re.compile(r"\b(WMSCK-\d{6}-\d{4,6})\b", re.IGNORECASE)
 _WMS_SKU_RE = re.compile(r"\b([A-Z]{3,5}\d{3,6}(?:-[A-Z0-9]{1,3})?)\b")
@@ -64,11 +75,17 @@ _WMS_TRANSFER_STATUS_MAP: dict[str, tuple[str, StatusTone]] = {
 }
 
 _WMS_SHIPPING_STATUS_MAP: dict[str, tuple[str, StatusTone]] = {
+    "DRAFT": ("Bản nháp vận đơn", "neutral"),
+    "CREATE_FAILED": ("Tạo vận đơn lỗi", "danger"),
     "CREATED": ("Mới tạo vận đơn", "warning"),
-    "IN_TRANSIT": ("Đang giao hàng", "info"),
+    "PICKING_UP": ("Đang lấy hàng", "info"),
+    "PICKED_UP": ("Đã lấy hàng", "info"),
+    "IN_TRANSIT": ("Đang vận chuyển", "info"),
     "DELIVERED": ("Đã giao thành công", "success"),
+    "DELIVERY_FAILED": ("Giao thất bại", "danger"),
+    "RETURNING": ("Đang chuyển hoàn", "warning"),
+    "RETURNED": ("Đã hoàn trả", "danger"),
     "CANCELLED": ("Đã hủy", "danger"),
-    "RETURNED": ("Hoàn trả", "danger"),
 }
 
 _SFA_STATUS_MAP: dict[str, tuple[str, StatusTone]] = {
@@ -131,6 +148,9 @@ _FORM_TYPE_VI: dict[str, str] = {
 @dataclass(frozen=True)
 class EntityLookupIntent:
     sfa_codes: tuple[str, ...] = ()
+    sfa_cluster_codes: tuple[str, ...] = ()
+    wms_deli_codes: tuple[str, ...] = ()
+    wms_tracking_codes: tuple[str, ...] = ()
     office_codes: tuple[str, ...] = ()
     oms_codes: tuple[str, ...] = ()
     wms_transfer_codes: tuple[str, ...] = ()
@@ -144,6 +164,9 @@ class EntityLookupIntent:
     def has_any(self) -> bool:
         return bool(
             self.sfa_codes
+            or self.sfa_cluster_codes
+            or self.wms_deli_codes
+            or self.wms_tracking_codes
             or self.office_codes
             or self.oms_codes
             or self.wms_transfer_codes
@@ -190,10 +213,36 @@ def detect_entity_lookup_intent(message: str) -> EntityLookupIntent:
     lowered = " ".join(text.lower().split())
 
     sfa_codes = tuple(dict.fromkeys(m.upper() for m in _SFA_CODE_RE.findall(text)))
+    sfa_cluster_codes = tuple(dict.fromkeys(m.upper() for m in _SFA_CLUSTER_RE.findall(text)))
+    wms_deli_codes = tuple(dict.fromkeys(m.upper() for m in _WMS_DELI_RE.findall(text)))
     office_codes = tuple(dict.fromkeys(m.upper() for m in _OFFICE_APR_RE.findall(text)))
     wms_transfer_codes = tuple(dict.fromkeys(m.upper() for m in _WMS_TRANSFER_RE.findall(text)))
     oms_candidates = _OMS_SHOPEE_RE.findall(text) + _OMS_TIKTOK_RE.findall(text)
     oms_codes = tuple(dict.fromkeys(oms_candidates))
+    wants_tracking_lookup = any(
+        k in lowered
+        for k in (
+            "vận đơn",
+            "van don",
+            "mã vận đơn",
+            "ma van don",
+            "tracking",
+            "viettel",
+            "247",
+            "đơn vị vận chuyển",
+            "don vi van chuyen",
+        )
+    )
+    cleaned_for_trk = _SFA_CODE_RE.sub(" ", _WMS_DELI_RE.sub(" ", _SFA_CLUSTER_RE.sub(" ", text)))
+    wms_tracking_codes = (
+        tuple(
+            dict.fromkeys(
+                t for t in CARRIER_TRACKING_CODE_RE.findall(cleaned_for_trk) if t not in oms_codes
+            )
+        )
+        if wants_tracking_lookup
+        else ()
+    )
 
     # Extract explicit SKU codes when user asks to check/inspect a product or SKU
     sku_found: list[str] = []
@@ -228,7 +277,7 @@ def detect_entity_lookup_intent(message: str) -> EntityLookupIntent:
             win = upper_text[max(0, m.start(1) - 6) : m.start(1) + len(tok) + 2]
             if any(
                 win.startswith(p) or tok.startswith(p)
-                for p in ("SF-", "LC-", "APR-", "WMSCK-", "COM00", "PO-")
+                for p in ("SF-", "LC-", "LCO-", "DELI-", "APR-", "WMSCK-", "COM00", "PO-")
             ):
                 continue
             pack_m = re.match(r"^([A-Z]{3,5}\d{3,6})-(\d{1,2})$", tok)
@@ -373,6 +422,9 @@ def detect_entity_lookup_intent(message: str) -> EntityLookupIntent:
 
     return EntityLookupIntent(
         sfa_codes=sfa_codes,
+        sfa_cluster_codes=sfa_cluster_codes,
+        wms_deli_codes=wms_deli_codes,
+        wms_tracking_codes=wms_tracking_codes,
         office_codes=office_codes,
         oms_codes=oms_codes,
         wms_transfer_codes=wms_transfer_codes,
@@ -388,14 +440,17 @@ async def _fetch_sfa_cards(
     dbs: ExternalDbRegistry,
     *,
     codes: tuple[str, ...],
+    cluster_codes: tuple[str, ...] = (),
     list_filter: str | None,
 ) -> list[dict[str, Any]]:
-    if codes:
+    if codes or cluster_codes:
         rows = await dbs.query_rows(
             "sfa",
             """
-            SELECT o.order_id, o.order_uuid, o.status, o.total_amount, o.returned_amount,
+            SELECT o.order_id, o.order_uuid, o.cluster_id, o.company_id, o.status,
+                   o.total_amount, o.shipping_amount, o.returned_amount,
                    o.warehouse_code, o.is_long_chau, o."createdAt" AS created_at,
+                   o.customer_snapshot, o.shipping_snapshot,
                    o.customer_snapshot->>'customerName' AS customer_name,
                    o.customer_snapshot->>'ebizCustomerCode' AS customer_code,
                    p.payment_method, p.status AS payment_status,
@@ -403,10 +458,11 @@ async def _fetch_sfa_cards(
             FROM "order" o
             LEFT JOIN payment p ON p.order_id = o.order_id
             WHERE UPPER(o.order_id) = ANY(:codes)
+               OR UPPER(COALESCE(o.cluster_id, '')) = ANY(:cids)
             ORDER BY o."createdAt" DESC
             LIMIT 4
             """,
-            {"codes": list(codes)},
+            {"codes": list(codes), "cids": list(cluster_codes)},
         )
     elif list_filter:
         where_extra = ""
@@ -419,8 +475,10 @@ async def _fetch_sfa_cards(
         rows = await dbs.query_rows(
             "sfa",
             f"""
-            SELECT o.order_id, o.order_uuid, o.status, o.total_amount, o.returned_amount,
+            SELECT o.order_id, o.order_uuid, o.cluster_id, o.company_id, o.status,
+                   o.total_amount, o.shipping_amount, o.returned_amount,
                    o.warehouse_code, o.is_long_chau, o."createdAt" AS created_at,
+                   o.customer_snapshot, o.shipping_snapshot,
                    o.customer_snapshot->>'customerName' AS customer_name,
                    o.customer_snapshot->>'ebizCustomerCode' AS customer_code,
                    p.payment_method, p.status AS payment_status,
@@ -439,18 +497,21 @@ async def _fetch_sfa_cards(
         return []
 
     order_ids = [str(r["order_id"]) for r in rows]
-    detail_rows = await dbs.query_rows(
-        "sfa",
-        """
-        SELECT order_id,
-               COALESCE(product_snapshot->>'productName', product_id) AS product_name,
-               COALESCE(product_snapshot->>'skuCode', product_id) AS sku,
-               COALESCE(quantity, 0) AS qty
-        FROM order_detail
-        WHERE order_id = ANY(:order_ids) AND is_gift IS DISTINCT FROM TRUE
-        ORDER BY id ASC
-        """,
-        {"order_ids": order_ids},
+    detail_rows, wms_ship_map = await asyncio.gather(
+        dbs.query_rows(
+            "sfa",
+            """
+            SELECT order_id,
+                   COALESCE(product_snapshot->>'productName', product_id) AS product_name,
+                   COALESCE(product_snapshot->>'skuCode', product_id) AS sku,
+                   COALESCE(quantity, 0) AS qty
+            FROM order_detail
+            WHERE order_id = ANY(:order_ids) AND is_gift IS DISTINCT FROM TRUE
+            ORDER BY id ASC
+            """,
+            {"order_ids": order_ids},
+        ),
+        fetch_wms_shipping_map_for_sfa_orders(dbs, rows),
     )
     items_by_order: dict[str, list[dict[str, Any]]] = {}
     for d in detail_rows:
@@ -478,6 +539,39 @@ async def _fetch_sfa_cards(
         ]
         if r.get("warehouse_code"):
             meta_rows.append({"label": "Kho xuất", "value": str(r["warehouse_code"])})
+
+        # Enrich SFA order card with live WMS shipping carrier & tracking!
+        fused_ship = wms_ship_map.get(oid.upper())
+        wms_ship = (
+            fused_ship.get("wms_shipment")
+            if isinstance(fused_ship, dict) and isinstance(fused_ship.get("wms_shipment"), dict)
+            else None
+        )
+        if wms_ship:
+            carrier_val = str(wms_ship.get("carrier_name") or format_carrier_label(wms_ship.get("carrier_code")))
+            svc = wms_ship.get("carrier_service_name")
+            sess = wms_ship.get("self_delivery_session")
+            if svc:
+                carrier_val = f"{carrier_val} ({svc})"
+            elif isinstance(sess, dict) and sess.get("driver_name"):
+                carrier_val = f"{carrier_val} · {sess['driver_name']}"
+            meta_rows.append({"label": "Đơn vị vận chuyển", "value": carrier_val})
+            trk = str(wms_ship.get("tracking_code") or "").strip()
+            if trk:
+                meta_rows.append({"label": "Mã vận đơn", "value": trk})
+            if wms_ship.get("wms_status_vi"):
+                meta_rows.append({"label": "Trạng thái giao vận", "value": str(wms_ship["wms_status_vi"])})
+        else:
+            ship_snap = r.get("shipping_snapshot") if isinstance(r.get("shipping_snapshot"), dict) else {}
+            planned_cc = str(ship_snap.get("carrierCode") or "").strip().upper()
+            if planned_cc:
+                meta_rows.append(
+                    {
+                        "label": "Đơn vị vận chuyển",
+                        "value": f"{format_carrier_label(planned_cc)} (chưa tạo vận đơn WMS)",
+                    }
+                )
+
         outstanding = float(r.get("outstanding_amount") or 0)
         if outstanding > 0:
             meta_rows.append({"label": "Còn phải thu", "value": _format_vnd(outstanding)})
@@ -890,6 +984,8 @@ async def _fetch_wms_ops_cards(
     dbs: ExternalDbRegistry,
     *,
     transfer_codes: tuple[str, ...],
+    shipment_source_codes: tuple[str, ...] = (),
+    tracking_codes: tuple[str, ...] = (),
     list_filter: str | None,
 ) -> list[dict[str, Any]]:
     if not dbs.is_configured("wms"):
@@ -954,22 +1050,58 @@ async def _fetch_wms_ops_cards(
                     "extra_badge": None,
                 }
             )
-    elif list_filter == "shipments_recent":
-        rows = await dbs.query_rows(
-            "wms",
-            """
-            SELECT shipping_order_id::text, source_order_id, company_id,
-                   carrier_code, tracking_code, status, total_fee,
-                   recipient_name, "createdAt" AS created_at
-            FROM shipping_order
-            ORDER BY id DESC
-            LIMIT 3
-            """,
-        )
+    if shipment_source_codes or tracking_codes or list_filter == "shipments_recent":
+        if shipment_source_codes or tracking_codes:
+            rows = await dbs.query_rows(
+                "wms",
+                """
+                SELECT shipping_order_id::text, source_order_id, company_id,
+                       delivery_method, carrier_code, carrier_service_name,
+                       tracking_code, status, total_fee, cod_amount,
+                       recipient_name, "createdAt" AS created_at
+                FROM shipping_order
+                WHERE UPPER(source_order_id) = ANY(:src_codes)
+                   OR UPPER(COALESCE(tracking_code, '')) = ANY(:trk_codes)
+                   OR UPPER(COALESCE(provider_order_code, '')) = ANY(:trk_codes)
+                ORDER BY CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END, shipment_no DESC, id DESC
+                LIMIT 3
+                """,
+                {
+                    "src_codes": list(shipment_source_codes),
+                    "trk_codes": list(tracking_codes),
+                },
+            )
+        else:
+            rows = await dbs.query_rows(
+                "wms",
+                """
+                SELECT shipping_order_id::text, source_order_id, company_id,
+                       delivery_method, carrier_code, carrier_service_name,
+                       tracking_code, status, total_fee, cod_amount,
+                       recipient_name, "createdAt" AS created_at
+                FROM shipping_order
+                ORDER BY id DESC
+                LIMIT 3
+                """,
+            )
         for r in rows:
             raw_st = str(r.get("status") or "CREATED").upper()
-            st_label, st_tone = _WMS_SHIPPING_STATUS_MAP.get(raw_st, (raw_st, "neutral"))
+            st_label, st_tone = _WMS_SHIPPING_STATUS_MAP.get(
+                raw_st, (format_shipping_status(raw_st), "neutral")
+            )
             cid = normalize_company_id(r.get("company_id"))
+            carrier_vi = format_carrier_label(r.get("carrier_code"), r.get("delivery_method"))
+            if r.get("carrier_service_name"):
+                carrier_vi = f"{carrier_vi} ({r['carrier_service_name']})"
+            meta_rows = [
+                {"label": "Đơn nguồn SFA", "value": str(r.get("source_order_id") or "")},
+                {"label": "Đơn vị vận chuyển", "value": carrier_vi},
+            ]
+            if r.get("tracking_code"):
+                meta_rows.append({"label": "Mã vận đơn", "value": str(r["tracking_code"])})
+            cod = float(r.get("cod_amount") or 0)
+            if cod > 0:
+                meta_rows.append({"label": "Thu hộ (COD)", "value": _format_vnd(cod)})
             cards.append(
                 {
                     "kind": "entity_card",
@@ -977,7 +1109,7 @@ async def _fetch_wms_ops_cards(
                     "entity_type": "WMS_SHIPMENT",
                     "entity_id": str(r.get("shipping_order_id") or ""),
                     "code": str(r.get("tracking_code") or r.get("source_order_id") or ""),
-                    "title": f"Vận đơn {r.get('carrier_code') or 'WMS'} · {r.get('source_order_id')}",
+                    "title": f"Vận đơn {format_carrier_label(r.get('carrier_code'), r.get('delivery_method'))} · {r.get('source_order_id')}",
                     "subtitle": f"{COMPANY_DISPLAY_NAMES.get(cid, cid)} · {r.get('recipient_name') or 'Khách B2B'}",
                     "status": raw_st,
                     "status_label": st_label,
@@ -986,10 +1118,7 @@ async def _fetch_wms_ops_cards(
                     "amount_formatted": _format_vnd(r.get("total_fee")),
                     "created_at": _format_vn_datetime(r.get("created_at")),
                     "deep_link_path": f"/wms/shipping/{r.get('shipping_order_id')}",
-                    "meta_rows": [
-                        {"label": "Đơn nguồn", "value": str(r.get("source_order_id") or "")},
-                        {"label": "Đơn vị vận chuyển", "value": str(r.get("carrier_code") or "Tự giao")},
-                    ],
+                    "meta_rows": meta_rows,
                     "line_items": [],
                     "total_items_count": 0,
                     "extra_badge": None,
@@ -1013,10 +1142,15 @@ async def extract_entity_cards(
         return EntityCardExtractionResult()
 
     tasks: list[Any] = []
-    if (intent.sfa_codes or intent.list_sfa_filter) and effective_role in _SFA_ALLOWED_ROLES:
+    if (
+        intent.sfa_codes or intent.sfa_cluster_codes or intent.list_sfa_filter
+    ) and effective_role in _SFA_ALLOWED_ROLES:
         tasks.append(
             _fetch_sfa_cards(
-                dbs, codes=intent.sfa_codes, list_filter=intent.list_sfa_filter
+                dbs,
+                codes=intent.sfa_codes,
+                cluster_codes=intent.sfa_cluster_codes,
+                list_filter=intent.list_sfa_filter,
             )
         )
     if (intent.oms_codes or intent.list_oms_filter) and effective_role in _OMS_ALLOWED_ROLES:
@@ -1036,12 +1170,22 @@ async def extract_entity_cards(
     if intent.wms_sku_codes and effective_role in _WMS_ALLOWED_ROLES:
         tasks.append(_fetch_wms_sku_cards(dbs, sku_codes=intent.wms_sku_codes))
     if (
-        intent.wms_transfer_codes or intent.list_wms_filter
+        intent.wms_transfer_codes
+        or intent.wms_deli_codes
+        or intent.wms_tracking_codes
+        or intent.list_wms_filter
+        or (intent.sfa_codes and effective_role == "operations")
     ) and effective_role in _WMS_ALLOWED_ROLES:
         tasks.append(
             _fetch_wms_ops_cards(
                 dbs,
                 transfer_codes=intent.wms_transfer_codes,
+                shipment_source_codes=(
+                    (*intent.wms_deli_codes, *intent.sfa_codes)
+                    if effective_role == "operations"
+                    else intent.wms_deli_codes
+                ),
+                tracking_codes=intent.wms_tracking_codes,
                 list_filter=intent.list_wms_filter,
             )
         )
@@ -1056,6 +1200,38 @@ async def extract_entity_cards(
             logger.warning("entity_card_lookup_failed", error=str(item))
             continue
         all_cards.extend(item)
+
+    # Fallback: if explicit SFA codes had no row in SFA DB (e.g. newer order already in WMS shipping_order),
+    # fetch WMS_SHIPMENT card directly so the user still gets a clickable shipping card!
+    if intent.sfa_codes and effective_role in _WMS_ALLOWED_ROLES:
+        existing_sfa_codes = {
+            str(c.get("code") or "").upper()
+            for c in all_cards
+            if c.get("entity_type") == "SFA_ORDER"
+        }
+        existing_wms_sources = {
+            str(m.get("value") or "").upper()
+            for c in all_cards
+            if c.get("entity_type") == "WMS_SHIPMENT"
+            for m in c.get("meta_rows") or []
+            if m.get("label") in {"Đơn nguồn SFA", "Đơn nguồn"}
+        }
+        missing_sfa_codes = tuple(
+            code
+            for code in intent.sfa_codes
+            if code.upper() not in existing_sfa_codes and code.upper() not in existing_wms_sources
+        )
+        if missing_sfa_codes:
+            try:
+                fallback_ship_cards = await _fetch_wms_ops_cards(
+                    dbs,
+                    transfer_codes=(),
+                    shipment_source_codes=missing_sfa_codes,
+                    list_filter=None,
+                )
+                all_cards.extend(fallback_ship_cards)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("entity_card_wms_sfa_fallback_failed", error=str(exc))
 
     all_cards = all_cards[:4]
     if not all_cards:
