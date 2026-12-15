@@ -1321,15 +1321,19 @@ async def _fetch_stuck_shipping_audit(
     if q.is_long_chau_only:
         sfa_where.append("(o.is_long_chau = TRUE OR o.order_id LIKE 'LC-%' OR o.order_id LIKE 'LCO-%')")
     if q.from_date:
-        sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') >= CAST(:from_ts AS timestamp)')
-        sfa_params["from_ts"] = f"{q.from_date} 00:00:00"
+        sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') >= :from_ts')
+        sfa_params["from_ts"] = datetime.strptime(f"{q.from_date} 00:00:00", "%Y-%m-%d %H:%M:%S")
     if q.cutoff_until_date:
         if q.cutoff_inclusive:
-            sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') <= CAST(:until_ts AS timestamp)')
-            sfa_params["until_ts"] = f"{q.cutoff_until_date} 23:59:59"
+            sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') <= :until_ts')
+            sfa_params["until_ts"] = datetime.strptime(
+                f"{q.cutoff_until_date} 23:59:59", "%Y-%m-%d %H:%M:%S"
+            )
         else:
-            sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') < CAST(:until_ts AS timestamp)')
-            sfa_params["until_ts"] = f"{q.cutoff_until_date} 00:00:00"
+            sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') < :until_ts')
+            sfa_params["until_ts"] = datetime.strptime(
+                f"{q.cutoff_until_date} 00:00:00", "%Y-%m-%d %H:%M:%S"
+            )
     elif q.month_filter:
         sfa_where.append("TO_CHAR(o.\"createdAt\" AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM') = :mo")
         sfa_params["mo"] = q.month_filter
@@ -1346,15 +1350,19 @@ async def _fetch_stuck_shipping_audit(
     if q.is_long_chau_only:
         wms_where.append("(source_order_id LIKE 'LC-%' OR source_order_id LIKE 'LCO-%')")
     if q.from_date:
-        wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') >= CAST(:from_ts AS timestamp)')
-        wms_params["from_ts"] = f"{q.from_date} 00:00:00"
+        wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') >= :from_ts')
+        wms_params["from_ts"] = datetime.strptime(f"{q.from_date} 00:00:00", "%Y-%m-%d %H:%M:%S")
     if q.cutoff_until_date:
         if q.cutoff_inclusive:
-            wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') <= CAST(:until_ts AS timestamp)')
-            wms_params["until_ts"] = f"{q.cutoff_until_date} 23:59:59"
+            wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') <= :until_ts')
+            wms_params["until_ts"] = datetime.strptime(
+                f"{q.cutoff_until_date} 23:59:59", "%Y-%m-%d %H:%M:%S"
+            )
         else:
-            wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') < CAST(:until_ts AS timestamp)')
-            wms_params["until_ts"] = f"{q.cutoff_until_date} 00:00:00"
+            wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') < :until_ts')
+            wms_params["until_ts"] = datetime.strptime(
+                f"{q.cutoff_until_date} 00:00:00", "%Y-%m-%d %H:%M:%S"
+            )
     elif q.month_filter:
         wms_where.append("TO_CHAR(\"createdAt\" AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM') = :mo")
         wms_params["mo"] = q.month_filter
@@ -1433,7 +1441,10 @@ async def _fetch_stuck_shipping_audit(
 
     batch_results = await asyncio.gather(*tasks, return_exceptions=True)
     for key, res in zip(task_keys, batch_results, strict=False):
-        if isinstance(res, Exception) or not isinstance(res, list):
+        if isinstance(res, Exception):
+            logger.warning("stuck_shipping_audit_query_failed", query_key=key, error=str(res)[:240])
+            continue
+        if not isinstance(res, list):
             continue
         if key == "sfa_agg" and res:
             sfa_total_count = int(_num(res[0].get("cnt")))
