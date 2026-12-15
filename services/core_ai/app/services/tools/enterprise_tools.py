@@ -2099,7 +2099,8 @@ def format_enterprise_snapshot(results: list[EnterpriseToolExecution]) -> str:
         if res.status == "success" and res.data:
             serialized = json.dumps(res.data, ensure_ascii=False, separators=(",", ":"))
             fair_cap = remaining_budget // remaining_success
-            cap = min(10_500, max(1_800, fair_cap))
+            max_single_cap = 15_500 if success_count == 1 else 10_500
+            cap = min(max_single_cap, max(1_800, fair_cap))
             if len(serialized) > cap:
                 serialized = serialized[:cap] + "...(truncated)"
             remaining_budget = max(0, remaining_budget - len(serialized))

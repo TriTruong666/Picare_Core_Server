@@ -2140,10 +2140,161 @@ def _build_org_visuals(
 def _build_sfa_shipping_visuals(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Synthesize KPI grid, carrier distribution bar chart & export sheet for SFA × WMS shipping."""
+    """Synthesize KPI grid, carrier/stuck-audit bar chart & export sheets for SFA × WMS shipping."""
+    stuck = payload.get("stuck_shipping_audit")
     carriers = payload.get("sfa_carrier_breakdown") or []
-    if not carriers:
+    if not carriers and not isinstance(stuck, dict):
         return None, [], []
+
+    if isinstance(stuck, dict):
+        sfa_cnt = int(_num(stuck.get("sfa_shipping_total_count")))
+        sfa_val = _num(stuck.get("sfa_shipping_total_value_vnd"))
+        wms_transit_cnt = int(_num(stuck.get("wms_in_transit_total_count")))
+        mismatch_cnt = int(_num(stuck.get("sfa_wms_sync_mismatch_count")))
+        window_label = str(stuck.get("filter_window") or "Lũy kế hiện tại")
+        by_wms_st = stuck.get("sfa_shipping_by_wms_status") or {}
+
+        kpi_grid = {
+            "kind": "kpi_grid",
+            "title": f"Đối soát Đơn SFA Treo Giao Hàng ({window_label})",
+            "subtitle": "Đối chiếu trực tiếp bảng order (SFA) ↔ shipping_order (WMS)",
+            "source_system": "WMS",
+            "items": [
+                {
+                    "id": "sfa_stuck_total",
+                    "label": "Đơn SFA treo SHIPPING",
+                    "value_formatted": f"{_fmt_vn_number(sfa_cnt)} đơn",
+                    "value_raw": sfa_cnt,
+                    "delta_text": window_label,
+                    "delta_direction": "flat",
+                    "delta_tone": "warning" if sfa_cnt > 0 else "positive",
+                    "caption": "Trạng thái SHIPPING trên SFA",
+                },
+                {
+                    "id": "sfa_stuck_value",
+                    "label": "Giá trị đơn SFA treo",
+                    "value_formatted": _fmt_vnd_compact(sfa_val),
+                    "value_raw": sfa_val,
+                    "delta_text": "Chưa kết chuyển hoàn tất",
+                    "delta_direction": "flat",
+                    "delta_tone": "neutral",
+                    "caption": "Tổng total_amount các đơn đang treo",
+                },
+                {
+                    "id": "wms_stuck_in_transit",
+                    "label": "Vận đơn WMS IN_TRANSIT",
+                    "value_formatted": f"{_fmt_vn_number(wms_transit_cnt)} đơn",
+                    "value_raw": wms_transit_cnt,
+                    "delta_text": f"Thêm {_fmt_vn_number(int(_num(stuck.get('wms_created_count_in_window'))))} đơn CREATED",
+                    "delta_direction": "flat",
+                    "delta_tone": "warning" if wms_transit_cnt > 0 else "positive",
+                    "caption": "Thực sự đang vận chuyển trên WMS",
+                },
+                {
+                    "id": "sfa_wms_sync_mismatch",
+                    "label": "Lệch đồng bộ WMS → SFA",
+                    "value_formatted": f"{_fmt_vn_number(mismatch_cnt)} đơn",
+                    "value_raw": mismatch_cnt,
+                    "delta_text": "Đã DELIVERED/CANCELLED/RETURNED bên WMS",
+                    "delta_direction": "down" if mismatch_cnt > 0 else "flat",
+                    "delta_tone": "negative" if mismatch_cnt > 0 else "positive",
+                    "caption": "Cần đối soát & cập nhật lại trạng thái SFA",
+                },
+            ],
+        }
+
+        st_labels = list(by_wms_st.keys())[:8]
+        charts: list[dict[str, Any]] = []
+        if st_labels:
+            charts.append(
+                {
+                    "kind": "inline_chart",
+                    "chart_id": "sfa_stuck_by_wms_status",
+                    "title": f"Phân rã {sfa_cnt} Đơn SFA SHIPPING theo Trạng thái WMS",
+                    "subtitle": window_label,
+                    "chart_type": "horizontal_bar",
+                    "switchable_types": ["bar"],
+                    "unit": "đơn",
+                    "value_format": "count",
+                    "source_system": "WMS",
+                    "labels": st_labels,
+                    "datasets": [
+                        {
+                            "label": "Số đơn SFA",
+                            "data": [int(_num(by_wms_st[k])) for k in st_labels],
+                            "color": "#F59E0B",
+                        }
+                    ],
+                    "footnote": "Đối chiếu mã đơn SFA (SHIPPING) với bản ghi shipping_order tương ứng trên WMS.",
+                }
+            )
+
+        sfa_rows_list = stuck.get("sfa_shipping_orders") or []
+        wms_rows_list = stuck.get("wms_in_transit_orders") or []
+        sheets: list[dict[str, Any]] = []
+        if sfa_rows_list:
+            sheets.append(
+                {
+                    "name": "Don_SFA_Treo_SHIPPING",
+                    "columns": [
+                        "Mã đơn SFA",
+                        "Ngày tạo",
+                        "Pháp nhân",
+                        "Khách hàng",
+                        "Giá trị đơn (VND)",
+                        "Trạng thái WMS",
+                        "Đơn vị vận chuyển",
+                        "Mã vận đơn",
+                        "Cước WMS (VND)",
+                    ],
+                    "rows": [
+                        [
+                            str(r.get("order_id") or ""),
+                            str(r.get("date") or ""),
+                            str(r.get("co") or ""),
+                            str(r.get("cust") or ""),
+                            int(_num(r.get("amt"))),
+                            str(r.get("wms_st") or ""),
+                            str(r.get("car") or ""),
+                            str(r.get("trk") or r.get("order_id") or ""),
+                            int(_num(r.get("fee"))),
+                        ]
+                        for r in sfa_rows_list
+                    ],
+                }
+            )
+        if wms_rows_list:
+            sheets.append(
+                {
+                    "name": "Van_Don_WMS_IN_TRANSIT",
+                    "columns": [
+                        "Mã đơn nguồn",
+                        "Ngày tạo",
+                        "Pháp nhân",
+                        "Đơn vị vận chuyển",
+                        "Mã vận đơn",
+                        "Người nhận",
+                        "Trạng thái WMS",
+                        "Trạng thái SFA",
+                        "Cước WMS (VND)",
+                    ],
+                    "rows": [
+                        [
+                            str(r.get("order_id") or ""),
+                            str(r.get("date") or ""),
+                            str(r.get("co") or ""),
+                            str(r.get("car") or ""),
+                            str(r.get("trk") or r.get("order_id") or ""),
+                            str(r.get("cust") or ""),
+                            str(r.get("wms_st") or "IN_TRANSIT"),
+                            str(r.get("sfa_st") or ""),
+                            int(_num(r.get("fee"))),
+                        ]
+                        for r in wms_rows_list
+                    ],
+                }
+            )
+        return kpi_grid, charts, sheets
 
     total_shipments = int(_num(payload.get("total_sfa_wms_shipments"))) or sum(
         int(_num(c.get("total_shipments"))) for c in carriers
@@ -2301,16 +2452,22 @@ def build_enterprise_visual_bundle(
         decision_needs_charts=decision_needs_charts,
     )
 
-    # If user neither needs visual charts/KPIs nor asked for a data export, emit ZERO clutter!
-    if not emit_charts and not wants_export:
-        return AnalyticsVisualBundle()
-
     succeeded = {
         r.tool_name: r.data
         for r in tool_results
         if r.status == "success" and r.data
     }
     if not succeeded:
+        return AnalyticsVisualBundle()
+
+    has_stuck_shipping_audit = isinstance(
+        (succeeded.get("sfa_wms_shipping") or {}).get("stuck_shipping_audit"), dict
+    )
+    if has_stuck_shipping_audit:
+        emit_charts = True
+
+    # If user neither needs visual charts/KPIs nor asked for a data export, emit ZERO clutter!
+    if not emit_charts and not wants_export:
         return AnalyticsVisualBundle()
 
     def _finalize(
@@ -2467,12 +2624,26 @@ def build_enterprise_visual_bundle(
         exports = (
             [
                 _make_export_card(
-                    export_id="picare_sfa_wms_shipping_report",
-                    title="Báo cáo Đơn vị Vận chuyển SFA (WMS)",
-                    description=(
-                        f"Gồm {len(sheets)} bảng đối chiếu tỷ trọng, trạng thái & cước giao vận SFA ↔ WMS."
+                    export_id=(
+                        "picare_sfa_wms_stuck_shipping_audit"
+                        if has_stuck_shipping_audit
+                        else "picare_sfa_wms_shipping_report"
                     ),
-                    filename_base="picare_van_chuyen_sfa_wms",
+                    title=(
+                        "Đối soát Đơn SFA Treo Giao Hàng (SFA × WMS)"
+                        if has_stuck_shipping_audit
+                        else "Báo cáo Đơn vị Vận chuyển SFA (WMS)"
+                    ),
+                    description=(
+                        f"Gồm {len(sheets)} bảng danh sách chi tiết đơn SFA treo SHIPPING & vận đơn WMS IN_TRANSIT."
+                        if has_stuck_shipping_audit
+                        else f"Gồm {len(sheets)} bảng đối chiếu tỷ trọng, trạng thái & cước giao vận SFA ↔ WMS."
+                    ),
+                    filename_base=(
+                        "picare_don_sfa_treo_giao_hang"
+                        if has_stuck_shipping_audit
+                        else "picare_van_chuyen_sfa_wms"
+                    ),
                     source_system="WMS",
                     sheets=sheets,
                 )
