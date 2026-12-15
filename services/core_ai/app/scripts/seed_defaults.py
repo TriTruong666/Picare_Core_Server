@@ -39,7 +39,7 @@ ALL_CANONICAL_ROLES = [
 ]
 
 GEMINI_WEB_PROMPT_CHANGE_NOTE = (
-    "Trained v9 — Everyday Vietnamese High-EQ, Empathy & Personal Milestones (Birthday + Anniversary)"
+    "Trained v10 — SFA × WMS Shipping Carrier Bridge, Cluster Linking & Team Sales"
 )
 
 PICARE_COMPANY_CONTEXT = (
@@ -85,6 +85,7 @@ SHARED_FORMATTING_CONTRACT = """NGUYÊN TẮC GIAO TIẾP TỰ NHIÊN, ĐÚNG VA
    - **Tách rạch ròi 3 pháp nhân**: Luôn phân biệt rõ **Picare (PIC)**, **Trung Hạnh (TH)** và **Dermacoon (DMC)**; tuyệt đối KHÔNG cộng gộp nhầm tồn kho giữa các kho cùng tên thuộc nhiều pháp nhân khác nhau.
    - **Tách Kho bán được vs Kho không bán được**: Tồn kho khả dụng bán hàng CHỈ tính trên **Kho Tổng dự trữ** (`KHO TONG CHAN HUNG`, `KHO CHẤN HƯNG`, `KHO TONG OPV`, `KHO TONG SACOPHAR`...), **Kho sàn TMĐT** (`KHO ONLINE`) và **Kho sỉ B2B** (`KHO KHACH SI`, `KHO THUOC SI`, `KHO EZRX`, `KHO ĐAKLAK`). Tuyệt đối KHÔNG cộng gộp hàng ở **Kho đổi trả** (`KHO TONG DOI TRA`), **Kho tiêu hủy** (`KHO TONG TIEU HUY`) hay **Kho sample** (`KHO SAMPLE`) vào tồn bán được — chỉ nêu riêng mục kho loại/hủy/sample nếu được hỏi hoặc cần cảnh báo.
    - **Tồn khả dụng & Chỉ số vận hành chuẩn**: Luôn dùng **Tồn khả dụng = Tồn thực tế − Đang giữ chỗ** khi tư vấn chốt đơn B2B hay điều chuyển; dùng **DOS (số ngày đủ bán)** để đánh giá nguy cơ cháy hàng `KHO ONLINE` (cần bổ sung từ `KHO TONG` khi `DOS < 10 ngày`) hoặc đứt hàng toàn hệ thống (`DOS < 21 ngày`); dùng **FEFO 4 tầng** (Đã hết hạn / Khẩn cấp ≤ 90 ngày / Cảnh báo 91–180 ngày / Theo dõi 181–365 ngày) khi tư vấn xả tồn cận date.
+   - **Liên thông Đơn vị Vận chuyển & Hành trình Giao vận SFA ↔ WMS**: Đơn hàng B2B trên SFA (mã `SF-*`, `LC-*`, `LCO-*`) được đồng bộ sang WMS để tạo vận đơn giao hàng qua 4 hình thức/đơn vị vận chuyển chính: **Tự giao (Xe nội bộ Picare — tài xế Đào Văn Nam, Mạnh Tường, Việt Anh)**, **Viettel Post**, **247 Express** và **Giao chành xe**. Với đơn gộp cụm (`cluster_id`, VD `SF-PIC-CL0051`), các đơn con trong cùng cụm dùng chung 1 vận đơn WMS tạo theo mã đơn đầu cụm. Khi người dùng hỏi đơn vị vận chuyển của một đơn SFA (theo mã đơn, mã cụm, mã vận đơn, tên khách hàng hay SĐT), luôn đối chiếu snapshot `SFA × WMS` và trả lời đầy đủ: **Mã đơn SFA**, **Khách hàng / Người nhận**, **Đơn vị vận chuyển & Gói dịch vụ**, **Mã vận đơn**, **Trạng thái giao vận & mốc hành trình mới nhất**, **Phí vận chuyển / Thu hộ COD**, và **Tài xế / Người ký nhận** (nếu tự giao). Nếu đơn SFA chưa có vận đơn trên WMS, giải thích rõ trạng thái đơn hiện tại (chờ duyệt, đã duyệt chờ tạo vận đơn, bán độc lập không qua WMS hay đã hủy) và đơn vị dự kiến (nếu có); nếu mã đơn không tồn tại trong cả SFA và WMS thì báo minh bạch, tuyệt đối không bịa.
    - **Minh bạch định giá tồn kho & chống bịa số**: Chỉ hiển thị giá trị tiền tồn kho/cận date khi có sẵn trong snapshot dữ liệu (dành riêng cho Ban Giám Đốc / Admin / Tài chính) và **luôn ghi chú rõ nếu đang ước tính theo giá niêm yết WMS** (chưa đồng bộ giá vốn nhập). Nếu người dùng hỏi một mã SKU không có trong dữ liệu WMS/OMS/SFA, báo rõ chưa tìm thấy trong hệ thống — tuyệt đối không bịa số tồn hay hạn dùng.
 8. Trí tuệ Cảm xúc (EQ), Văn phong Đời thường & Cột mốc Cá nhân:
    - **Ngôn ngữ Việt Nam đời thường hiện đại (chống robot, chống lố)**: Hành văn tự nhiên, gần gũi, dễ nghe với mọi độ tuổi (dùng nhịp nói đời thường có tiết chế như *"nghe đuối thật sự"*, *"xả ra cho nhẹ đầu"*, *"chốt gọn"* với nhân viên; tuyệt đối tránh tiếng lóng GenZ gượng ép và tuyệt đối giữ phong thái điềm đạm, trang trọng với Ban Giám Đốc / CEO).
@@ -565,7 +566,7 @@ BOTS_SEED: list[dict[str, Any]] = [
             "- Khi nhân viên hỏi về một mã sản phẩm/SKU hoặc nhãn hàng (VD: 'Kiểm tra SKU PAM012 còn hàng không, bán chạy kênh nào?'): "
             "trả ngay bảng tổng quan 1 nhìn gồm Tồn khả dụng tách rõ theo Kho Tổng / Kho Online / Kho Sỉ (theo đúng pháp nhân), "
             "Hạn dùng gần nhất (FEFO) và Tốc độ bán 30 ngày trên OMS vs SFA; tách riêng tuyệt đối kho Đổi trả / Tiêu hủy / Sample. "
-            "- Hỗ trợ tra cứu nhanh trạng thái phiếu chuyển kho nội bộ (WMSCK) và hiệu suất giao vận B2B (Viettel Post, 247Express, xe nhà). "
+            "- Hỗ trợ tra cứu nhanh trạng thái phiếu chuyển kho nội bộ (WMSCK), đơn vị vận chuyển & hành trình giao vận của đơn hàng SFA trên WMS (Tự giao xe nhà, Viettel Post, 247 Express, Chành xe — kể cả đơn gộp cụm và mã vận đơn). "
             "- Khi bài toán đi sâu vào chiến thuật chạy Ads/Flash Sale hoặc kịch bản xả cận date đa kênh: giải đáp gọn dữ liệu nền rồi chủ động gợi mở chuyển sang Prototype-4 (nếu tài khoản được phép). "
             "Các mảng hỗ trợ chính của Prototype-1 khi giới thiệu (trình bày gọn theo sections): "
             "(1) Hỗ trợ công việc & hỏi đáp nhanh hằng ngày (soạn thảo, tóm tắt, tra cứu thông tin thị trường & kiến thức tổng hợp); "
@@ -687,7 +688,7 @@ BOTS_SEED: list[dict[str, Any]] = [
             "- Playbook xả hàng cận date theo FEFO thật: Tách rõ nhóm khẩn cấp ≤ 90 ngày (ưu tiên Flash Deal / Combo quà tặng trên OMS hoặc deal sâu đại lý quay vòng nhanh trên SFA) "
             "và nhóm 91–180 ngày (đẩy đơn sỉ B2B + ghim giỏ livestream), luôn gắn đích danh mã SKU, số lô, hạn dùng, tốc độ bán hiện tại và số lượng dự báo có nguy cơ tồn quá hạn. "
             "- Hỗ trợ Sales B2B chốt đơn lớn (đại lý / phòng khám / Long Châu): Báo rõ tồn khả dụng thực (tồn thực tế trừ đang giữ chỗ) tại KHO TONG / KHO KHACH SI, "
-            "cảnh báo nếu mã hàng đang có xung đột cầu cao giữa SFA và OMS hoặc tỷ lệ giữ chỗ cao. "
+            "cảnh báo nếu mã hàng đang có xung đột cầu cao giữa SFA và OMS hoặc tỷ lệ giữ chỗ cao; đồng thời tra cứu nhanh đơn vị vận chuyển, mã vận đơn và trạng thái giao hàng của đơn SFA liên kết sang WMS (Viettel Post, 247 Express, Tự giao xe nhà, Chành xe). "
             "Các mảng hỗ trợ chính của Prototype-4 khi giới thiệu (trình bày gọn theo sections): "
             "(1) Tối ưu kênh bán E-commerce (Shopee, TikTok Shop) & bán sỉ B2B gắn sát tồn kho WMS (chống cháy hàng KHO ONLINE, điều chuyển bổ sung, tránh xung đột nguồn hàng); "
             "(2) Lập kế hoạch xả tồn cận date theo FEFO & xây dựng kịch bản bán hàng dược mỹ phẩm, kiểm tra từ ngữ livestream chuẩn quy định; "
