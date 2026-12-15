@@ -11,6 +11,7 @@ from app.services.tools.enterprise_tools import (
     EnterpriseToolExecution,
     _extract_sku_code,
 )
+from app.services.tools.sfa_wms_shipping import has_sfa_shipping_code, has_shipping_carrier_cue
 
 _MONTH_MENTION_RE = re.compile(
     r"(?:tháng|thang|\bt)\s*(\d{1,2})(?:\s*[/.-]\s*(20\d{2}))?",
@@ -136,6 +137,16 @@ _QUANTITATIVE_METRIC_CUES: tuple[str, ...] = (
     "kho online",
     "kho tổng",
     "kho tong",
+    "đơn vị vận chuyển",
+    "don vi van chuyen",
+    "nhà vận chuyển",
+    "nha van chuyen",
+    "vận chuyển",
+    "van chuyen",
+    "vận đơn",
+    "van don",
+    "giao vận",
+    "giao van",
     "wms",
     "oms",
     "sfa",
@@ -405,9 +416,9 @@ def should_emit_visual_charts(
     if has_entity_cards and not has_strong_aggregate_verb:
         return False
 
-    # Single specific SKU lookup (e.g. "Kiểm tra SKU SVR001") should NOT emit
-    # a whole company-wide warehouse bar chart unless user asked for an overview/report
-    if _extract_sku_code(lowered) is not None and not has_strong_aggregate_verb:
+    # Single specific SKU or SFA order/shipment lookup should NOT emit a company-wide
+    # bar chart unless the user explicitly asked for an aggregate report/comparison
+    if (_extract_sku_code(lowered) is not None or has_sfa_shipping_code(message)) and not has_strong_aggregate_verb:
         return False
 
     # If Gemini Decision 1 ran and gave low visual confidence, respect its suppression
@@ -2126,6 +2137,142 @@ def _build_org_visuals(
     return kpi_grid, charts, sheets
 
 
+def _build_sfa_shipping_visuals(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Synthesize KPI grid, carrier distribution bar chart & export sheet for SFA × WMS shipping."""
+    carriers = payload.get("sfa_carrier_breakdown") or []
+    if not carriers:
+        return None, [], []
+
+    total_shipments = int(_num(payload.get("total_sfa_wms_shipments"))) or sum(
+        int(_num(c.get("total_shipments"))) for c in carriers
+    )
+    total_delivered = sum(int(_num(c.get("delivered"))) for c in carriers)
+    total_active = sum(int(_num(c.get("active_shipments"))) for c in carriers)
+    total_fee = sum(_num(c.get("active_fee_vnd")) for c in carriers)
+    delivered_pct = round((total_delivered / total_active) * 100, 1) if total_active > 0 else 0.0
+    top_carrier = carriers[0]
+
+    kpi_items = [
+        {
+            "id": "sfa_ship_total",
+            "label": "Tổng vận đơn SFA (WMS)",
+            "value_formatted": f"{_fmt_vn_number(total_shipments)} đơn",
+            "value_raw": total_shipments,
+            "delta_text": f"{len(carriers)} đơn vị giao vận",
+            "delta_direction": "flat",
+            "delta_tone": "neutral",
+            "caption": "Liên kết trực tiếp SFA ↔ WMS",
+        },
+        {
+            "id": "sfa_ship_delivered",
+            "label": "Đã giao thành công",
+            "value_formatted": f"{_fmt_vn_number(total_delivered)} đơn",
+            "value_raw": total_delivered,
+            "delta_text": f"Tỷ lệ giao đạt {delivered_pct:.1f}%".replace(".", ","),
+            "delta_direction": "up" if delivered_pct >= 80 else "flat",
+            "delta_tone": "positive" if delivered_pct >= 80 else "warning",
+            "caption": f"Trên {_fmt_vn_number(total_active)} vận đơn hiệu lực",
+        },
+        {
+            "id": "sfa_ship_top_carrier",
+            "label": "Đơn vị chủ lực",
+            "value_formatted": str(top_carrier.get("carrier_name") or top_carrier.get("carrier_code") or ""),
+            "value_raw": int(_num(top_carrier.get("total_shipments"))),
+            "delta_text": f"{_fmt_vn_number(int(_num(top_carrier.get('total_shipments'))))} đơn ({top_carrier.get('share_pct', 0)}%)",
+            "delta_direction": "flat",
+            "delta_tone": "positive",
+            "caption": "Chiếm tỷ trọng cao nhất",
+        },
+        {
+            "id": "sfa_ship_fee",
+            "label": "Tổng cước vận chuyển",
+            "value_formatted": _fmt_vnd_compact(total_fee),
+            "value_raw": total_fee,
+            "delta_text": "Không tính vận đơn đã hủy",
+            "delta_direction": "flat",
+            "delta_tone": "neutral",
+            "caption": "Viettel Post · 247 Express · Chành xe",
+        },
+    ]
+
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": "Tổng quan Giao vận SFA × WMS",
+        "subtitle": "Phân bổ theo đơn vị vận chuyển trên WMS",
+        "source_system": "WMS",
+        "items": kpi_items,
+    }
+
+    charts = [
+        {
+            "kind": "inline_chart",
+            "chart_id": "sfa_wms_shipping_carriers",
+            "title": "Số lượng Vận đơn SFA theo Đơn vị Vận chuyển",
+            "subtitle": "Đơn vị: Vận đơn (WMS)",
+            "chart_type": "horizontal_bar",
+            "switchable_types": ["bar"],
+            "unit": "đơn",
+            "value_format": "count",
+            "source_system": "WMS",
+            "labels": [
+                str(c.get("carrier_name") or c.get("carrier_code") or "")[:28]
+                for c in carriers[:6]
+            ],
+            "datasets": [
+                {
+                    "label": "Tổng vận đơn",
+                    "data": [int(_num(c.get("total_shipments"))) for c in carriers[:6]],
+                    "color": "#2563EB",
+                },
+                {
+                    "label": "Đã giao thành công",
+                    "data": [int(_num(c.get("delivered"))) for c in carriers[:6]],
+                    "color": "#10B981",
+                },
+            ],
+            "footnote": "Dữ liệu trực tiếp từ bảng shipping_order trên Picare WMS cho các đơn SFA (SF-/LC-/LCO-).",
+        }
+    ]
+
+    sheets = [
+        {
+            "name": "Don_Vi_Van_Chuyen_SFA",
+            "columns": [
+                "Đơn vị vận chuyển",
+                "Hình thức",
+                "Tổng vận đơn",
+                "Tỷ trọng (%)",
+                "Đã giao",
+                "Đang giao",
+                "Mới tạo",
+                "Giao lỗi / Hoàn",
+                "Đã hủy",
+                "Tỷ lệ giao (%)",
+                "Tổng cước (VND)",
+            ],
+            "rows": [
+                [
+                    str(c.get("carrier_name") or c.get("carrier_code") or ""),
+                    str(c.get("delivery_method_vi") or ""),
+                    int(_num(c.get("total_shipments"))),
+                    float(_num(c.get("share_pct"))),
+                    int(_num(c.get("delivered"))),
+                    int(_num(c.get("in_transit"))),
+                    int(_num(c.get("created"))),
+                    int(_num(c.get("delivery_failed"))) + int(_num(c.get("returned"))),
+                    int(_num(c.get("cancelled"))),
+                    float(_num(c.get("delivered_rate_pct"))),
+                    int(_num(c.get("active_fee_vnd"))),
+                ]
+                for c in carriers
+            ],
+        }
+    ]
+    return kpi_grid, charts, sheets
+
+
 def build_enterprise_visual_bundle(
     *,
     message: str,
@@ -2305,6 +2452,32 @@ def build_enterprise_visual_bundle(
                 )
             ]
             if all_sheets
+            else []
+        )
+        return _finalize(kpi_grid, charts, exports)
+
+    # Case 2a: SFA × WMS Shipping Carrier analytics priority (when user asks aggregate carrier breakdown)
+    if (
+        "sfa_wms_shipping" in succeeded
+        and has_shipping_carrier_cue(lowered)
+        and "wms_warehouse_stock" not in succeeded
+        and "cross_channel_supply_demand" not in succeeded
+    ):
+        kpi_grid, charts, sheets = _build_sfa_shipping_visuals(succeeded["sfa_wms_shipping"])
+        exports = (
+            [
+                _make_export_card(
+                    export_id="picare_sfa_wms_shipping_report",
+                    title="Báo cáo Đơn vị Vận chuyển SFA (WMS)",
+                    description=(
+                        f"Gồm {len(sheets)} bảng đối chiếu tỷ trọng, trạng thái & cước giao vận SFA ↔ WMS."
+                    ),
+                    filename_base="picare_van_chuyen_sfa_wms",
+                    source_system="WMS",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
             else []
         )
         return _finalize(kpi_grid, charts, exports)

@@ -23,6 +23,12 @@ from app.services.tools.sfa_team_sales import (
     fetch_sfa_team_and_member_analytics,
     resolve_sfa_focus_bucket,
 )
+from app.services.tools.sfa_wms_shipping import (
+    has_sfa_shipping_code,
+    has_shipping_carrier_cue,
+    resolve_sfa_shipping_focus_bucket,
+    run_sfa_wms_shipping_lookup,
+)
 from app.services.tools.supply_chain_bridge import (
     run_cross_channel_supply_demand,
     run_upgraded_wms_warehouse_stock,
@@ -147,6 +153,15 @@ TOOL_SPECS: dict[str, EnterpriseToolSpec] = {
             {"ceo", "admin", "finance", "sales", "marketing_ecom", "operations"}
         ),
     ),
+    "sfa_wms_shipping": EnterpriseToolSpec(
+        name="sfa_wms_shipping",
+        source_db="wms",
+        label="SFA × WMS · Đơn vị Vận chuyển & Giao vận B2B",
+        status_message="Đang đối chiếu đơn hàng SFA với vận đơn & đơn vị vận chuyển trên WMS...",
+        allowed_roles=frozenset(
+            {"ceo", "admin", "finance", "sales", "marketing_ecom", "operations"}
+        ),
+    ),
     "office_revenue_and_budgets": EnterpriseToolSpec(
         name="office_revenue_and_budgets",
         source_db="office",
@@ -222,6 +237,21 @@ _INTERNAL_OWNER_CUES: tuple[str, ...] = (
     "giu cho",
     "vận đơn",
     "van don",
+    "mã vận đơn",
+    "ma van don",
+    "đơn vị vận chuyển",
+    "don vi van chuyen",
+    "nhà vận chuyển",
+    "nha van chuyen",
+    "đvvc",
+    "dvvc",
+    "giao vận",
+    "giao van",
+    "chành xe",
+    "chanh xe",
+    "viettel post",
+    "247 express",
+    "247express",
     "chuỗi cung ứng",
     "chuoi cung ung",
     "tồn khả dụng",
@@ -271,6 +301,8 @@ _BRAND_KEYWORDS: tuple[str, ...] = (
 _NON_PRODUCT_CODE_PREFIXES: tuple[str, ...] = (
     "SF-",
     "LC-",
+    "LCO-",
+    "DELI-",
     "APR-",
     "WMSCK-",
     "COM00",
@@ -400,11 +432,12 @@ def select_enterprise_tools(
         return []
 
     has_explicit_sku = _extract_sku_code(lowered) is not None
+    has_explicit_sfa_ship_code = has_sfa_shipping_code(message)
     # Pure emotional venting / casual banter never needs enterprise DB lookups
     if detect_empathy_intent(message).is_empathy_chat:
         return []
 
-    explicit_internal_db = has_explicit_sku or any(
+    explicit_internal_db = has_explicit_sku or has_explicit_sfa_ship_code or any(
         tok in lowered
         for tok in (
             "oms",
@@ -446,6 +479,21 @@ def select_enterprise_tools(
             "xa hang",
             "vận đơn",
             "van don",
+            "mã vận đơn",
+            "ma van don",
+            "giao vận",
+            "giao van",
+            "viettel post",
+            "viettelpost",
+            "247 express",
+            "247express",
+            "247_express",
+            "chành xe",
+            "chanh xe",
+            "tự giao",
+            "tu giao",
+            "xe nhà",
+            "xe nha",
             *_SFA_TEAM_OR_MEMBER_CUES,
         )
     )
@@ -573,6 +621,16 @@ def select_enterprise_tools(
             add("oms_orders_and_finance")
             if mentions_ecom_channel or mentions_catalog_cue:
                 add("oms_catalog_and_stock")
+        mentions_sfa_shipping = has_sfa_shipping_code(text_scope) or (
+            has_shipping_carrier_cue(text_scope)
+            and not (
+                any(k in text_scope for k in ("shopee", "tiktok", "haravan", "oms"))
+                and not any(k in text_scope for k in ("sfa", "b2b", "wms", "chành xe", "chanh xe", "tự giao", "tu giao", "xe nhà", "xe nha", "viettel", "247"))
+            )
+        )
+        if mentions_sfa_shipping:
+            add("sfa_wms_shipping")
+
         if any(
             w in text_scope
             for w in (
@@ -650,6 +708,8 @@ def select_enterprise_tools(
                 "van don",
                 "viettel post",
                 "247express",
+                "247 express",
+                "247_express",
                 "nhập kho",
                 "nhap kho",
                 "inbound",
@@ -1021,6 +1081,69 @@ def select_enterprise_tools(
         _extract_product_keyword(recent_context) if not mentions_internal_current else None
     )
 
+    # Prune redundant heavy tools on focused SFA × WMS shipping carrier / tracking queries
+    # so `sfa_wms_shipping` receives full snapshot budget with zero truncation!
+    asks_non_shipping_stock = any(
+        w in lowered
+        for w in (
+            "tồn kho",
+            "ton kho",
+            "tồn khả dụng",
+            "ton kha dung",
+            "cận date",
+            "can date",
+            "cận hạn",
+            "can han",
+            "fefo",
+            "chuyển kho",
+            "chuyen kho",
+            "điều chuyển",
+            "dieu chuyen",
+            "wmsck-",
+            "reservation",
+            "giữ chỗ",
+            "giu cho",
+            "nhập kho",
+            "nhap kho",
+            "inbound",
+            "cháy hàng",
+            "chay hang",
+            "xả tồn",
+            "xa ton",
+        )
+    )
+    asks_non_shipping_finance_or_sales = any(
+        w in lowered
+        for w in (
+            "doanh thu",
+            "doanh số",
+            "doanh so",
+            "số bán",
+            "so ban",
+            "ngân sách",
+            "ngan sach",
+            "budget",
+            "tồn quỹ",
+            "ton quy",
+            "công nợ",
+            "cong no",
+            "thực thu",
+            "thuc thu",
+            "lợi nhuận",
+            "loi nhuan",
+            "phòng ban",
+            "phong ban",
+            "headcount",
+            *_SFA_TEAM_OR_MEMBER_CUES,
+        )
+    )
+    if (
+        "sfa_wms_shipping" in chosen
+        and not asks_non_shipping_stock
+        and not asks_non_shipping_finance_or_sales
+    ):
+        chosen = ["sfa_wms_shipping"]
+
     # Prune redundant revenue/catalog tools on pure WMS/supply-chain turns so
     # wms_warehouse_stock & cross_channel_supply_demand receive full snapshot budget.
     if (
@@ -1056,7 +1179,13 @@ def select_enterprise_tools(
         chosen = [
             name
             for name in chosen
-            if name in {"wms_warehouse_stock", "cross_channel_supply_demand", "office_org_and_approvals"}
+            if name
+            in {
+                "wms_warehouse_stock",
+                "cross_channel_supply_demand",
+                "sfa_wms_shipping",
+                "office_org_and_approvals",
+            }
         ]
 
     # Prune redundant non-SFA tools added by Decision 1 on pure SFA team/member queries
@@ -1064,6 +1193,7 @@ def select_enterprise_tools(
     if (
         "sfa_b2b_sales" in chosen
         and any(tok in lowered for tok in _SFA_TEAM_OR_MEMBER_CUES)
+        and "sfa_wms_shipping" not in chosen
         and not any(
             w in lowered
             for w in (
@@ -1823,6 +1953,11 @@ async def _execute_single_tool(
                 effective_role=effective_role,
                 focus_query=plan.focus_query,
             )
+        if spec.name == "sfa_wms_shipping":
+            return await run_sfa_wms_shipping_lookup(
+                dbs,
+                focus_query=plan.focus_query,
+            )
         if spec.name == "office_revenue_and_budgets":
             return await _run_office_revenue_and_budgets(dbs)
         if spec.name == "office_org_and_approvals":
@@ -1834,6 +1969,8 @@ async def _execute_single_tool(
         focus_bucket = (
             resolve_sfa_focus_bucket(plan.focus_query)
             if spec.name == "sfa_b2b_sales"
+            else resolve_sfa_shipping_focus_bucket(plan.focus_query)
+            if spec.name == "sfa_wms_shipping"
             else _normalize_focus_bucket(plan.focus_query)
         )
         scope_parts: dict[str, Any] = {
