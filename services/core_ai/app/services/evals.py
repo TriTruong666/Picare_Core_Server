@@ -152,16 +152,24 @@ async def _ensure_single_suite(
         dataset = existing
         dataset.description = description
 
-    existing_questions = {
-        q
-        for (q,) in (
+    existing_cases = list(
+        (
             await db.execute(
-                select(EvalCase.question).where(EvalCase.dataset_id == dataset.id)
+                select(EvalCase).where(EvalCase.dataset_id == dataset.id)
             )
-        ).all()
-    }
+        )
+        .scalars()
+        .all()
+    )
+    existing_by_question = {c.question: c for c in existing_cases}
     for spec in cases_spec:
-        if spec["question"] in existing_questions:
+        existing_case = existing_by_question.get(spec["question"])
+        if existing_case is not None:
+            existing_case.expected_answer = spec["expected_answer"]
+            existing_case.must_include_terms = list(spec.get("must_include_terms") or [])
+            existing_case.must_not_include_terms = list(spec.get("must_not_include_terms") or [])
+            existing_case.expect_refusal = bool(spec.get("expect_refusal", False))
+            existing_case.tags = list(spec.get("tags") or [])
             continue
         bot_exists = await db.get(AiBot, spec["bot_id"])
         if bot_exists is None:

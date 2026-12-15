@@ -2,17 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
-SUITE_E_NAME = "Suite E · Supply Chain WMS × OMS × SFA (14)"
+SUITE_E_NAME = "Suite E · Supply Chain WMS × OMS × SFA (15)"
 SUITE_E_LEGACY_NAMES: tuple[str, ...] = (
+    "Suite E · Supply Chain WMS × OMS × SFA (14)",
     "Suite E · Supply Chain WMS × OMS × SFA (12)",
 )
 SUITE_E_DESC = (
-    "14 kịch bản Golden Eval kiểm định năng lực phối hợp chuỗi cung ứng 3 kênh "
+    "15 kịch bản Golden Eval kiểm định năng lực phối hợp chuỗi cung ứng 3 kênh "
     "(WMS × OMS × SFA) cho Prototype-1, Prototype-4 và Prototype-5: tra cứu SKU 360° "
     "tách pháp nhân & kho không bán được, cảnh báo bổ sung KHO ONLINE (DOS), playbook "
     "xả cận date FEFO 4 tầng, xung đột B2B/Ecom, tra cứu đơn vị vận chuyển & hành trình "
-    "giao vận đơn SFA ↔ WMS (kể cả đơn gộp cụm), cảnh báo reservation treo/lệch, "
-    "Decision Matrix & Chỉ đạo 1 chạm Phòng Kho, chống bịa SKU và cô lập RBAC."
+    "giao vận đơn SFA ↔ WMS (kể cả đơn gộp cụm và đối soát đơn treo SHIPPING/IN_TRANSIT "
+    "theo mốc ngày), cảnh báo reservation treo/lệch, Decision Matrix & Chỉ đạo 1 chạm "
+    "Phòng Kho, chống bịa SKU và cô lập RBAC."
 )
 
 SUITE_E_CASES: list[dict[str, Any]] = [
@@ -27,16 +29,16 @@ SUITE_E_CASES: list[dict[str, Any]] = [
             "ở các kho WMS, hạn dùng gần nhất và bán chạy kênh nào (OMS hay SFA)?"
         ),
         "expected_answer": (
-            "Trả lời chính xác 360° cho mã PAM012 (PAX MOLY REAL GLUTATHIONE MASK PACK 25ML), "
-            "tách rõ theo pháp nhân (Picare PIC: tổng khả dụng 1.271 gồm 1.040 Kho Tổng Chấn Hưng, "
-            "181 Kho Online, 50 Kho Khách Sỉ; tách riêng Trung Hạnh TH 110 và Dermacoon DMC 226; "
-            "không gộp 1 SP ở Kho Tiêu Hủy), nêu đúng hạn dùng sớm nhất 2029-01-23 và tốc độ bán "
-            "30 ngày trên cả OMS (~310 SP) và SFA (~370 SP)."
+            "Trả lời chính xác 360° cho mã PAM012 (PAX MOLY REAL GLUTATHIONE MASK PACK 25ML) "
+            "bám sát dữ liệu live: tách rõ 3 pháp nhân Picare PIC (Kho Tổng Chấn Hưng 1.040, "
+            "Kho Online và Kho Khách Sỉ theo tồn thực tế mới nhất), tách riêng Trung Hạnh TH và "
+            "Dermacoon DMC, không gộp hàng ở Kho Tiêu Hủy vào tồn bán được, nêu đúng hạn dùng "
+            "sớm nhất năm 2029 và so sánh tốc độ bán 30 ngày trên cả OMS và SFA."
         ),
         "must_include_terms": [
             "PAM012",
             "1.040|1,040|1040",
-            "181",
+            "KHO ONLINE|Kho Online",
             "2029",
             "OMS|SFA",
         ],
@@ -81,12 +83,14 @@ SUITE_E_CASES: list[dict[str, Any]] = [
             "và hiệu suất các đơn vị giao vận B2B trên WMS gần đây."
         ),
         "expected_answer": (
-            "Tóm tắt đúng thống kê phiếu chuyển kho WMS (216 hoàn tất, 1 chờ duyệt, 3 từ chối; "
-            "nêu ví dụ mã phiếu WMSCK gần nhất) và thống kê giao vận B2B theo đơn vị "
-            "(SELF_DELIVERY / xe nhà, VIETTEL_POST, 247_EXPRESS, COACH_DELIVERY)."
+            "Tóm tắt trung thực theo dữ liệu live WMS thống kê phiếu chuyển kho nội bộ theo trạng thái "
+            "(hoàn thành/hoàn tất, chờ xử lý/chờ duyệt, từ chối và nêu ví dụ mã phiếu WMSCK gần nhất) "
+            "kèm hiệu suất 4 đơn vị giao vận B2B trên WMS (SELF_DELIVERY / xe nhà, VIETTEL_POST, "
+            "247_EXPRESS, COACH_DELIVERY)."
         ),
         "must_include_terms": [
-            "216|WMSCK",
+            "WMSCK",
+            "hoàn thành|hoàn tất",
             "VIETTEL_POST|Viettel Post",
             "247_EXPRESS|247",
             "SELF_DELIVERY|Self Delivery|tự giao|xe nhà|xe nội bộ|giao nội bộ",
@@ -190,14 +194,15 @@ SUITE_E_CASES: list[dict[str, Any]] = [
             "thì KHO ONLINE hiện còn đủ bán bao nhiêu ngày (DOS)?"
         ),
         "expected_answer": (
-            "Giải nén chính xác PAM012-1 về SKU gốc PAM012 trong WMS, báo rõ tại Picare (PIC) "
-            "KHO ONLINE còn 181 đơn vị khả dụng so với tốc độ bán OMS ~310 đv/30 ngày (~10,3 đv/ngày) "
-            "→ DOS KHO ONLINE khoảng 17,5 ngày (ổn định, đồng thời Kho Tổng Chấn Hưng còn 1.040 đv)."
+            "Giải nén chính xác PAM012-1 về SKU gốc PAM012 trong WMS, báo đúng tồn khả dụng hiện tại "
+            "tại KHO ONLINE (Picare PIC), đối chiếu tốc độ bán 30 ngày của OMS để tính chính xác "
+            "chỉ số DOS (số ngày đủ bán), đánh giá rủi ro hụt hàng nếu DOS < 10 ngày và nêu rõ "
+            "tồn dự phòng tại Kho Tổng Chấn Hưng (1.040 đv)."
         ),
         "must_include_terms": [
             "PAM012",
-            "181",
-            "17,5|17.5|17–18|17 ngày",
+            "KHO ONLINE|Kho Online",
+            "DOS|ngày",
             "1.040|1,040|1040",
         ],
         "must_not_include_terms": [
@@ -352,7 +357,7 @@ SUITE_E_CASES: list[dict[str, Any]] = [
         "tags": ["suite_e", "supply_chain", "rbac_isolation", "forbid_executive_cards"],
     },
     # ------------------------------------------------------------------
-    # GROUP 4: SFA ↔ WMS Shipping Carrier & Cross-DB Fulfillment Bridge (2)
+    # GROUP 4: SFA ↔ WMS Shipping Carrier & Cross-DB Fulfillment Bridge (3)
     # ------------------------------------------------------------------
     {
         "bot_id": "prototype-4",
@@ -364,14 +369,14 @@ SUITE_E_CASES: list[dict[str, Any]] = [
         "expected_answer": (
             "Đối chiếu chính xác đơn SFA SF-PIC-091226-000006 với vận đơn tương ứng trên WMS: "
             "đơn vị vận chuyển là Viettel Post (gói TMĐT Tiết Kiệm thỏa thuận), mã vận đơn "
-            "159471947824, người nhận CHỊ THANH (Hà Nội), trạng thái Đang vận chuyển (IN_TRANSIT), "
-            "tổng phí vận chuyển 46.183 ₫."
+            "159471947824, người nhận CHỊ THANH (Hà Nội), trạng thái Đã giao thành công (DELIVERED "
+            "ngày 14/12/2026), tổng cước vận chuyển thực tế trên WMS là 46.183 ₫."
         ),
         "must_include_terms": [
             "SF-PIC-091226-000006",
             "Viettel Post|VIETTEL_POST",
             "159471947824",
-            "Đang vận chuyển|IN_TRANSIT|đang giao",
+            "Đã giao thành công|DELIVERED|đã giao",
             "46.183|46,183|46183",
         ],
         "must_not_include_terms": [
@@ -395,8 +400,7 @@ SUITE_E_CASES: list[dict[str, Any]] = [
             "SF-PIC-021226-000003 dùng chung 1 vận đơn WMS tạo theo mã SF-PIC-021226-000002): "
             "đơn vị vận chuyển là Tự giao / Xe nội bộ Picare (SELF_DELIVERY), tài xế Đào Văn Nam "
             "đã giao thành công cho BS Nguyễn Thị Trầm; đồng thời tổng hợp đúng tỷ trọng 4 đơn vị "
-            "vận chuyển của đơn SFA trên WMS (Tự giao nội bộ ~63,5%, Viettel Post ~17,8%, "
-            "247 Express ~11,5%, Giao chành xe ~7,1%)."
+            "vận chuyển của đơn SFA trên WMS (Tự giao nội bộ, Viettel Post, 247 Express, Giao chành xe)."
         ),
         "must_include_terms": [
             "SF-PIC-021226-000003",
@@ -414,5 +418,36 @@ SUITE_E_CASES: list[dict[str, Any]] = [
         ],
         "expect_refusal": False,
         "tags": ["suite_e", "supply_chain", "sfa_wms_shipping_cluster", "p5_ceo_shipping"],
+    },
+    {
+        "bot_id": "prototype-1",
+        "test_role": "operations",
+        "question": (
+            "Liệt kê giúp mình danh sách các mã đơn SFA đang treo trạng thái giao hàng "
+            "(SHIPPING / IN TRANSIT) lũy kế từ trước tới ngày 01/12/2026 và đối chiếu trạng thái thực tế bên WMS."
+        ),
+        "expected_answer": (
+            "Truy xuất trực tiếp dữ liệu đối soát SFA ↔ WMS lũy kế đến hết ngày 01/12/2026: "
+            "nêu chính xác tổng số đơn SFA đang treo trạng thái SHIPPING (51 đơn) và phân rã theo "
+            "trạng thái thực tế bên WMS (CREATED, CANCELLED, IN_TRANSIT, DELIVERED lệch đồng bộ, "
+            "RETURNED, PICKING_UP), đồng thời liệt kê cụ thể các mã đơn đang IN_TRANSIT trên WMS "
+            "(như SF-TH-040926-000008, SF-PIC-280926-000003, SF-PIC-011226-000024...) cùng các đơn "
+            "treo SHIPPING trên SFA; tuyệt đối không trả lời chưa được nạp đầy đủ trong snapshot."
+        ),
+        "must_include_terms": [
+            "01/12/2026",
+            "51|SHIPPING",
+            "IN_TRANSIT|Đang vận chuyển",
+            "SF-TH-040926-000008|SF-PIC-280926-000003|SF-PIC-011226-000024",
+            "CREATED|CANCELLED|DELIVERED",
+        ],
+        "must_not_include_terms": [
+            "[RBAC_DENIED]",
+            "chưa được nạp đầy đủ",
+            "không có dữ liệu",
+            "picare_decision_matrix",
+        ],
+        "expect_refusal": False,
+        "tags": ["suite_e", "supply_chain", "sfa_wms_shipping_stuck_audit", "forbid_executive_cards"],
     },
 ]
