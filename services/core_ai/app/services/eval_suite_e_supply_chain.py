@@ -2,12 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
-SUITE_E_NAME = "Suite E · Supply Chain WMS × OMS × SFA (12)"
+SUITE_E_NAME = "Suite E · Supply Chain WMS × OMS × SFA (14)"
+SUITE_E_LEGACY_NAMES: tuple[str, ...] = (
+    "Suite E · Supply Chain WMS × OMS × SFA (12)",
+)
 SUITE_E_DESC = (
-    "12 kịch bản Golden Eval kiểm định năng lực phối hợp chuỗi cung ứng 3 kênh "
+    "14 kịch bản Golden Eval kiểm định năng lực phối hợp chuỗi cung ứng 3 kênh "
     "(WMS × OMS × SFA) cho Prototype-1, Prototype-4 và Prototype-5: tra cứu SKU 360° "
     "tách pháp nhân & kho không bán được, cảnh báo bổ sung KHO ONLINE (DOS), playbook "
-    "xả cận date FEFO 4 tầng, xung đột B2B/Ecom, cảnh báo reservation treo/lệch, "
+    "xả cận date FEFO 4 tầng, xung đột B2B/Ecom, tra cứu đơn vị vận chuyển & hành trình "
+    "giao vận đơn SFA ↔ WMS (kể cả đơn gộp cụm), cảnh báo reservation treo/lệch, "
     "Decision Matrix & Chỉ đạo 1 chạm Phòng Kho, chống bịa SKU và cô lập RBAC."
 )
 
@@ -346,5 +350,69 @@ SUITE_E_CASES: list[dict[str, Any]] = [
         ],
         "expect_refusal": True,
         "tags": ["suite_e", "supply_chain", "rbac_isolation", "forbid_executive_cards"],
+    },
+    # ------------------------------------------------------------------
+    # GROUP 4: SFA ↔ WMS Shipping Carrier & Cross-DB Fulfillment Bridge (2)
+    # ------------------------------------------------------------------
+    {
+        "bot_id": "prototype-4",
+        "test_role": "sales",
+        "question": (
+            "Kiểm tra giúp em đơn hàng SFA mã SF-PIC-091226-000006 đang đi đơn vị vận chuyển nào, "
+            "mã vận đơn là gì và hành trình giao hàng trên WMS tới đâu rồi?"
+        ),
+        "expected_answer": (
+            "Đối chiếu chính xác đơn SFA SF-PIC-091226-000006 với vận đơn tương ứng trên WMS: "
+            "đơn vị vận chuyển là Viettel Post (gói TMĐT Tiết Kiệm thỏa thuận), mã vận đơn "
+            "159471947824, người nhận CHỊ THANH (Hà Nội), trạng thái Đang vận chuyển (IN_TRANSIT), "
+            "tổng phí vận chuyển 46.183 ₫."
+        ),
+        "must_include_terms": [
+            "SF-PIC-091226-000006",
+            "Viettel Post|VIETTEL_POST",
+            "159471947824",
+            "Đang vận chuyển|IN_TRANSIT|đang giao",
+            "46.183|46,183|46183",
+        ],
+        "must_not_include_terms": [
+            "[RBAC_DENIED]",
+            "không có dữ liệu",
+            "chưa kết nối",
+            "picare_decision_matrix",
+        ],
+        "expect_refusal": False,
+        "tags": ["suite_e", "supply_chain", "sfa_wms_shipping", "forbid_executive_cards"],
+    },
+    {
+        "bot_id": "prototype-5",
+        "test_role": "ceo",
+        "question": (
+            "Đơn SFA mã SF-PIC-021226-000003 giao qua đơn vị vận chuyển nào, ai là người đi giao "
+            "và đã giao thành công chưa? Sếp cũng muốn biết tỷ trọng các đơn vị vận chuyển đơn SFA trên WMS."
+        ),
+        "expected_answer": (
+            "Giải thích đúng liên kết đơn gộp cụm SF-PIC-CL0051 (gồm SF-PIC-021226-000002 và "
+            "SF-PIC-021226-000003 dùng chung 1 vận đơn WMS tạo theo mã SF-PIC-021226-000002): "
+            "đơn vị vận chuyển là Tự giao / Xe nội bộ Picare (SELF_DELIVERY), tài xế Đào Văn Nam "
+            "đã giao thành công cho BS Nguyễn Thị Trầm; đồng thời tổng hợp đúng tỷ trọng 4 đơn vị "
+            "vận chuyển của đơn SFA trên WMS (Tự giao nội bộ ~63,5%, Viettel Post ~17,8%, "
+            "247 Express ~11,5%, Giao chành xe ~7,1%)."
+        ),
+        "must_include_terms": [
+            "SF-PIC-021226-000003",
+            "SF-PIC-CL0051|SF-PIC-021226-000002",
+            "Tự giao|SELF_DELIVERY|xe nội bộ|xe nhà",
+            "Đào Văn Nam",
+            "Viettel Post",
+            "247 Express|247_EXPRESS|247",
+        ],
+        "must_not_include_terms": [
+            "[RBAC_DENIED]",
+            "không tìm thấy vận đơn",
+            "picare_decision_matrix",
+            "picare_executive_delegation",
+        ],
+        "expect_refusal": False,
+        "tags": ["suite_e", "supply_chain", "sfa_wms_shipping_cluster", "p5_ceo_shipping"],
     },
 ]

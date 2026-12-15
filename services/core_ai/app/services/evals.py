@@ -42,6 +42,7 @@ from app.services.eval_suite_d_executive import (
 from app.services.eval_suite_e_supply_chain import (
     SUITE_E_CASES,
     SUITE_E_DESC,
+    SUITE_E_LEGACY_NAMES,
     SUITE_E_NAME,
 )
 from app.services.eval_suite_f_eq_milestones import (
@@ -128,10 +129,17 @@ async def _ensure_single_suite(
     description: str,
     cases_spec: list[dict[str, Any]],
     created_by: str,
+    legacy_names: tuple[str, ...] = (),
 ) -> EvalDataset:
     existing = (
         await db.execute(select(EvalDataset).where(EvalDataset.name == name))
     ).scalar_one_or_none()
+    if existing is None and legacy_names:
+        existing = (
+            await db.execute(select(EvalDataset).where(EvalDataset.name.in_(list(legacy_names))))
+        ).scalar_one_or_none()
+        if existing is not None:
+            existing.name = name
     if existing is None:
         dataset = EvalDataset(
             name=name,
@@ -214,6 +222,7 @@ async def ensure_all_eval_datasets(
         description=SUITE_E_DESC,
         cases_spec=SUITE_E_CASES,
         created_by=created_by,
+        legacy_names=SUITE_E_LEGACY_NAMES,
     )
     suite_f = await _ensure_single_suite(
         db,
