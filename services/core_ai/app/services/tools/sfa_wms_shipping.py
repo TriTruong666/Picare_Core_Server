@@ -174,6 +174,7 @@ SFA_SHIPPING_CUES: tuple[str, ...] = (
     "giao that bai",
     "chuyển hoàn",
     "chuyen hoan",
+    "shipping",
     "in transit",
     "in_transit",
     "trạng thái giao",
@@ -181,6 +182,10 @@ SFA_SHIPPING_CUES: tuple[str, ...] = (
     "treo giao",
     "đang giao",
     "dang giao",
+    "chưa giao",
+    "chua giao",
+    "chờ giao",
+    "cho giao",
     "quá hạn giao",
     "qua han giao",
     "tồn đọng giao",
@@ -503,6 +508,9 @@ def extract_sfa_shipping_query(focus_query: str | None) -> SfaShippingQuery:
             from_date = single_d
         else:
             cutoff_until_date = single_d
+            # "từ đầu năm đến DD/MM/YYYY" -> set YTD start date from the cutoff year
+            if any(k in folded for k in ("tu dau nam", "dau nam nay", "dau nam den", "dau nam toi")):
+                from_date = f"{single_d[:4]}-01-01"
             # Pure "trước ngày DD/MM/YYYY" without "tới/đến/lũy kế/trở về trước" -> strict <
             if (
                 any(k in folded for k in ("truoc ngay", "truoc "))
@@ -512,6 +520,8 @@ def extract_sfa_shipping_query(focus_query: str | None) -> SfaShippingQuery:
                 )
             ):
                 cutoff_inclusive = False
+    elif any(k in folded for k in ("tu dau nam", "dau nam nay")):
+        from_date = f"{datetime.now(_VN_TZ).year:04d}-01-01"
 
     # Only extract month_filter when NOT already parsed as a specific full date
     raw_without_dates = _ISO_DATE_RE.sub(" ", _VN_DATE_RE.sub(" ", raw))
@@ -543,7 +553,24 @@ def extract_sfa_shipping_query(focus_query: str | None) -> SfaShippingQuery:
             "doi soat giao",
             "luy ke",
         )
-    ) or (status_filter == "IN_TRANSIT" and (cutoff_until_date is not None or from_date is not None))
+    ) or (
+        status_filter == "IN_TRANSIT"
+        and (
+            cutoff_until_date is not None
+            or from_date is not None
+            or any(
+                k in folded
+                for k in (
+                    "shipping",
+                    "in transit",
+                    "in_transit",
+                    "danh sach",
+                    "liet ke",
+                    "loc ",
+                )
+            )
+        )
+    )
 
     driver_filter: str | None = None
     for driver_cue, canonical in (
@@ -1191,7 +1218,17 @@ def build_stuck_shipping_audit(
         if query.carrier_filter and carrier_code != query.carrier_filter:
             continue
 
-        carrier_name = format_carrier_label(carrier_code) if carrier_code else "Chưa chọn"
+        carrier_short_map = {
+            "SELF_DELIVERY": "Tự giao",
+            "VIETTEL_POST": "Viettel Post",
+            "247_EXPRESS": "247 Express",
+            "COACH_DELIVERY": "Chành xe",
+        }
+        carrier_name = (
+            carrier_short_map.get(carrier_code, format_carrier_label(carrier_code))
+            if carrier_code
+            else "Chưa chọn"
+        )
         tracking_code = (primary_wms.get("tracking_code") or None) if primary_wms else None
         wms_fee = round(_num(primary_wms.get("total_fee"))) if primary_wms else 0
 
@@ -1206,7 +1243,7 @@ def build_stuck_shipping_audit(
             "order_id": oid,
             "date": _format_vn_date_only(row.get("created_at") or row.get("createdAt")),
             "co": cid,
-            "cust": cust_raw[:42],
+            "cust": cust_raw[:30],
             "amt": round(_num(row.get("total_amount"))),
             "wms_st": wms_status,
             "car": carrier_name,
@@ -1298,7 +1335,7 @@ def build_stuck_shipping_audit(
             wms_status_window_counts.get("PICKING_UP", 0) + wms_status_window_counts.get("PICKED_UP", 0)
         ),
         "wms_in_transit_orders": wms_transit_items[:40],
-        "sfa_shipping_orders": sfa_items[:75],
+        "sfa_shipping_orders": sfa_items[:120],
     }
 
 
@@ -1399,7 +1436,7 @@ async def _fetch_stuck_shipping_audit(
                 FROM "order" o
                 WHERE {sfa_where_sql}
                 ORDER BY o."createdAt" ASC
-                LIMIT 100
+                LIMIT 150
                 """,
                 sfa_params,
             )
@@ -2229,10 +2266,9 @@ async def run_sfa_wms_shipping_lookup(
             payload["not_found_codes"] = not_found_codes
         payload["sfa_carrier_breakdown"] = formatted_carriers
     elif stuck_shipping_audit is not None:
-        # Put stuck/in-transit audit FIRST with compact carrier breakdown so ALL rows fit with ZERO truncation!
+        # Put stuck/in-transit audit FIRST and keep payload super tight so 100+ rows fit with ZERO truncation!
         payload["stuck_shipping_audit"] = stuck_shipping_audit
         payload["total_sfa_wms_shipments"] = total_all_sfa_shipments
-        payload["sfa_carrier_breakdown"] = formatted_carriers
     else:
         payload["total_sfa_wms_shipments"] = total_all_sfa_shipments
         payload["sfa_carrier_breakdown"] = formatted_carriers

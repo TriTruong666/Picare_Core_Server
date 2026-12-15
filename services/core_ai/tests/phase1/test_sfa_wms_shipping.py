@@ -385,6 +385,27 @@ def test_stuck_shipping_cutoff_query_parsing_reconciliation_and_visuals():
     assert q_strict.cutoff_inclusive is False
     assert q_strict.is_stuck_audit is True
 
+    # Real user phrasing: "lọc cho t danh sách các đơn đang ở trạng thái shipping trong sfa từ đầu năm đến 10/12/2026"
+    ytd_prompt = "lọc cho t danh sách các đơn đang ở trạng thái shipping trong sfa từ đầu năm đến 10/12/2026"
+    q_ytd = extract_sfa_shipping_query(ytd_prompt)
+    assert q_ytd.status_filter == "IN_TRANSIT"
+    assert q_ytd.from_date == "2026-01-01"
+    assert q_ytd.cutoff_until_date == "2026-12-10"
+    assert q_ytd.cutoff_inclusive is True
+    assert q_ytd.is_stuck_audit is True
+    assert [p.spec.name for p in select_enterprise_tools(ytd_prompt)] == ["sfa_wms_shipping"]
+    assert "from:2026-01-01" in resolve_sfa_shipping_focus_bucket(ytd_prompt)
+    assert "until:2026-12-10" in resolve_sfa_shipping_focus_bucket(ytd_prompt)
+
+    # Generic SFA shipping status filter without explicit date -> still triggers sfa_wms_shipping!
+    assert [p.spec.name for p in select_enterprise_tools("cho t xem các đơn shipping trên sfa")] == [
+        "sfa_wms_shipping"
+    ]
+    # Pure OMS Shopee shipping query must NOT trigger sfa_wms_shipping
+    assert "sfa_wms_shipping" not in [
+        p.spec.name for p in select_enterprise_tools("đơn Shopee trạng thái shipping trên OMS")
+    ]
+
     # Tool router selects sfa_wms_shipping cleanly for stuck shipping queries
     plans = select_enterprise_tools(prompt)
     assert [p.spec.name for p in plans] == ["sfa_wms_shipping"]
