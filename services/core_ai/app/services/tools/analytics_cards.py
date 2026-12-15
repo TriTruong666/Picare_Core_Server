@@ -2613,10 +2613,10 @@ def build_enterprise_visual_bundle(
         )
         return _finalize(kpi_grid, charts, exports)
 
-    # Case 2a: SFA × WMS Shipping Carrier analytics priority (when user asks aggregate carrier breakdown)
+    # Case 2a: SFA × WMS Shipping Carrier / Stuck Audit analytics priority
     if (
         "sfa_wms_shipping" in succeeded
-        and has_shipping_carrier_cue(lowered)
+        and (has_shipping_carrier_cue(lowered) or has_stuck_shipping_audit)
         and "wms_warehouse_stock" not in succeeded
         and "cross_channel_supply_demand" not in succeeded
     ):

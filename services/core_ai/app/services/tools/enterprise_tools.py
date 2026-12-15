@@ -2093,13 +2093,13 @@ def format_enterprise_snapshot(results: list[EnterpriseToolExecution]) -> str:
     """Format successful live DB results into a compact, fair-share token-bounded block."""
     blocks: list[str] = []
     success_count = sum(1 for r in results if r.status == "success" and r.data)
-    remaining_budget = 16_000
+    remaining_budget = 22_000 if success_count == 1 else 16_000
     remaining_success = max(1, success_count)
     for res in results:
         if res.status == "success" and res.data:
             serialized = json.dumps(res.data, ensure_ascii=False, separators=(",", ":"))
             fair_cap = remaining_budget // remaining_success
-            max_single_cap = 15_500 if success_count == 1 else 10_500
+            max_single_cap = 22_000 if success_count == 1 else 10_500
             cap = min(max_single_cap, max(1_800, fair_cap))
             if len(serialized) > cap:
                 serialized = serialized[:cap] + "...(truncated)"
