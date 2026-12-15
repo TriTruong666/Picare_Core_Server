@@ -111,6 +111,16 @@ _HARD_BUSINESS_TASK_CUES: tuple[str, ...] = (
     "chuyen kho",
     "vận đơn",
     "van don",
+    "đơn vị vận chuyển",
+    "don vi van chuyen",
+    "nhà vận chuyển",
+    "nha van chuyen",
+    "giao vận",
+    "giao van",
+    "chành xe",
+    "chanh xe",
+    "viettel post",
+    "247 express",
     "báo cáo",
     "bao cao",
     "xuất file",
@@ -144,7 +154,7 @@ _HARD_BUSINESS_TASK_CUES: tuple[str, ...] = (
 )
 
 _SKU_OR_DOC_CODE_RE = re.compile(
-    r"\b(?:SF-|APR-|WMSCK-|LC-|[A-Z]{3,5}\d{3,6})\b",
+    r"\b(?:SF-|APR-|WMSCK-|LC-|LCO-|DELI-|[A-Z]{3,5}\d{3,6})\b",
     re.IGNORECASE,
 )
 

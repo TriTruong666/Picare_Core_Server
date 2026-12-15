@@ -255,6 +255,8 @@ _SALES_CUES: tuple[str, ...] = (
     "flash sale",
     "sku",
     "sf-",
+    "lc-",
+    "lco-",
 )
 
 _CEO_STRATEGY_CUES: tuple[str, ...] = (
@@ -294,7 +296,7 @@ _BOT_JURISDICTION_DESCRIPTIONS: dict[str, str] = {
     "prototype-1": (
         "Trợ lý Đa năng, Điều phối Vận hành & Ghi chú Pinote: viết/tạo Pinote & đặt lịch nhắc "
         "công việc cho toàn bộ thành viên, giải đáp câu hỏi tổng quát, tra cứu nhanh 360° tồn kho "
-        "đa kho WMS/OMS/SFA, phiếu chuyển kho, vận đơn và chuyển tiếp đúng chuyên gia khi vào nghiệp vụ sâu."
+        "đa kho WMS/OMS/SFA, phiếu chuyển kho, đơn vị vận chuyển & vận đơn SFA ↔ WMS và chuyển tiếp đúng chuyên gia khi vào nghiệp vụ sâu."
     ),
     "prototype-2": (
         "Chuyên gia Tài chính, Kế toán & Ngân sách: doanh thu chuẩn kế toán, COGS, dòng tiền, "
