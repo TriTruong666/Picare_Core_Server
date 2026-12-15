@@ -53,6 +53,8 @@ CARRIER_TRACKING_CODE_RE = re.compile(r"\b([1-9]\d{9,14})\b")
 VN_PHONE_RE = re.compile(r"\b(0\d{8,10})\b")
 _MONTH_RE = re.compile(r"(?:thang|tháng|\bt)\s*0?(\d{1,2})(?:\s*[/\-]\s*(20\d{2}))?", re.IGNORECASE)
 _ISO_MONTH_RE = re.compile(r"(20\d{2})-(0[1-9]|1[0-2])")
+_VN_DATE_RE = re.compile(r"\b(0?[1-9]|[12]\d|3[01])[/\-.](0?[1-9]|1[0-2])[/\-.](20\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
 
 CARRIER_DISPLAY_VI: dict[str, str] = {
     "VIETTEL_POST": "Viettel Post",
@@ -172,6 +174,19 @@ SFA_SHIPPING_CUES: tuple[str, ...] = (
     "giao that bai",
     "chuyển hoàn",
     "chuyen hoan",
+    "in transit",
+    "in_transit",
+    "trạng thái giao",
+    "trang thai giao",
+    "treo giao",
+    "đang giao",
+    "dang giao",
+    "quá hạn giao",
+    "qua han giao",
+    "tồn đọng giao",
+    "ton dong giao",
+    "chưa giao xong",
+    "chua giao xong",
 )
 
 
@@ -303,6 +318,10 @@ class SfaShippingQuery:
     status_filter: str | None = None  # IN_TRANSIT | DELIVERED | CREATED | PROBLEM | UNSHIPPED | CANCELLED
     company_filter: str | None = None  # PIC | TH | DMC
     month_filter: str | None = None  # YYYY-MM
+    from_date: str | None = None  # YYYY-MM-DD (inclusive)
+    cutoff_until_date: str | None = None  # YYYY-MM-DD
+    cutoff_inclusive: bool = True
+    is_stuck_audit: bool = False
     driver_filter: str | None = None
     customer_search: str | None = None
     is_long_chau_only: bool = False
@@ -408,7 +427,21 @@ def extract_sfa_shipping_query(focus_query: str | None) -> SfaShippingQuery:
         status_filter = "PROBLEM"
     elif any(k in folded for k in ("chua tao van don", "chua co van don", "chua giao van", "chua xuat van don")):
         status_filter = "UNSHIPPED"
-    elif any(k in folded for k in ("dang giao", "dang van chuyen", "in_transit", "dang di phat")):
+    elif any(
+        k in folded
+        for k in (
+            "dang giao",
+            "dang van chuyen",
+            "in_transit",
+            "in transit",
+            "dang di phat",
+            "shipping",
+            "treo trang thai giao",
+            "treo giao",
+            "chua giao xong",
+            "qua han giao",
+        )
+    ):
         status_filter = "IN_TRANSIT"
     elif any(k in folded for k in ("cho lay", "moi tao", "chua lay hang", "picking_up")):
         status_filter = "CREATED"
@@ -428,17 +461,89 @@ def extract_sfa_shipping_query(focus_query: str | None) -> SfaShippingQuery:
     if len(comp_hits) == 1:
         company_filter = comp_hits[0]
 
+    # Extract explicit calendar dates (DD/MM/YYYY or YYYY-MM-DD) for cutoff / range audits
+    found_dates: list[str] = []
+    for m_vn_d in _VN_DATE_RE.finditer(raw):
+        dd, mm, yyyy = int(m_vn_d.group(1)), int(m_vn_d.group(2)), int(m_vn_d.group(3))
+        if 1 <= mm <= 12 and 1 <= dd <= 31:
+            iso_d = f"{yyyy:04d}-{mm:02d}-{dd:02d}"
+            if iso_d not in found_dates:
+                found_dates.append(iso_d)
+    for m_iso_d in _ISO_DATE_RE.finditer(raw):
+        iso_d = f"{m_iso_d.group(1)}-{m_iso_d.group(2)}-{m_iso_d.group(3)}"
+        if iso_d not in found_dates:
+            found_dates.append(iso_d)
+
+    from_date: str | None = None
+    cutoff_until_date: str | None = None
+    cutoff_inclusive = True
+    if len(found_dates) >= 2:
+        sorted_d = sorted(found_dates[:2])
+        from_date, cutoff_until_date = sorted_d[0], sorted_d[1]
+    elif len(found_dates) == 1:
+        single_d = found_dates[0]
+        asks_until = any(
+            k in folded
+            for k in (
+                "toi ngay",
+                "den ngay",
+                "tinh toi",
+                "tinh den",
+                "luy ke",
+                "tu truoc",
+                "tro ve truoc",
+                "truoc ngay",
+                "truoc ",
+                "<= ",
+                "het ngay",
+            )
+        )
+        asks_since = any(k in folded for k in ("tu ngay", "sau ngay", "ke tu")) and not asks_until
+        if asks_since:
+            from_date = single_d
+        else:
+            cutoff_until_date = single_d
+            # Pure "trước ngày DD/MM/YYYY" without "tới/đến/lũy kế/trở về trước" -> strict <
+            if (
+                any(k in folded for k in ("truoc ngay", "truoc "))
+                and not any(
+                    k in folded
+                    for k in ("toi", "den", "luy ke", "tro ve truoc", "tinh den", "tinh toi", "het ngay")
+                )
+            ):
+                cutoff_inclusive = False
+
+    # Only extract month_filter when NOT already parsed as a specific full date
+    raw_without_dates = _ISO_DATE_RE.sub(" ", _VN_DATE_RE.sub(" ", raw))
+    folded_without_dates = _fold_vn(raw_without_dates)
     month_filter: str | None = None
-    m_iso = _ISO_MONTH_RE.search(raw)
-    if m_iso:
-        month_filter = f"{m_iso.group(1)}-{m_iso.group(2)}"
-    else:
-        m_vn = _MONTH_RE.search(folded)
-        if m_vn:
-            m_num = int(m_vn.group(1))
-            if 1 <= m_num <= 12:
-                year = m_vn.group(2) or "2026"
-                month_filter = f"{year}-{m_num:02d}"
+    if not cutoff_until_date and not from_date:
+        m_iso = _ISO_MONTH_RE.search(raw_without_dates)
+        if m_iso:
+            month_filter = f"{m_iso.group(1)}-{m_iso.group(2)}"
+        else:
+            m_vn = _MONTH_RE.search(folded_without_dates)
+            if m_vn:
+                m_num = int(m_vn.group(1))
+                if 1 <= m_num <= 12:
+                    year = m_vn.group(2) or "2026"
+                    month_filter = f"{year}-{m_num:02d}"
+
+    is_stuck_audit = any(
+        k in folded
+        for k in (
+            "treo",
+            "ton dong",
+            "qua han",
+            "lau chua giao",
+            "chua hoan tat giao",
+            "chua giao xong",
+            "chua dong bo",
+            "lech trang thai",
+            "doi soat giao",
+            "luy ke",
+        )
+    ) or (status_filter == "IN_TRANSIT" and (cutoff_until_date is not None or from_date is not None))
 
     driver_filter: str | None = None
     for driver_cue, canonical in (
@@ -467,6 +572,10 @@ def extract_sfa_shipping_query(focus_query: str | None) -> SfaShippingQuery:
         status_filter=status_filter,
         company_filter=company_filter,
         month_filter=month_filter,
+        from_date=from_date,
+        cutoff_until_date=cutoff_until_date,
+        cutoff_inclusive=cutoff_inclusive,
+        is_stuck_audit=is_stuck_audit,
         driver_filter=driver_filter,
         customer_search=customer_search,
         is_long_chau_only=is_long_chau_only,
@@ -495,6 +604,12 @@ def resolve_sfa_shipping_focus_bucket(focus_query: str | None) -> str:
         parts.append("co:" + q.company_filter)
     if q.month_filter:
         parts.append("mo:" + q.month_filter)
+    if q.from_date:
+        parts.append("from:" + q.from_date)
+    if q.cutoff_until_date:
+        parts.append(("until:" if q.cutoff_inclusive else "before:") + q.cutoff_until_date)
+    if q.is_stuck_audit:
+        parts.append("stuck:1")
     if q.driver_filter:
         parts.append("drv:" + _fold_vn(q.driver_filter).replace(" ", "_"))
     if q.is_long_chau_only:
@@ -750,6 +865,7 @@ def merge_order_and_wms_shipments(
 
         if primary_formatted is not None:
             record["has_wms_shipment"] = True
+            record["actual_wms_total_fee_vnd"] = primary_formatted.get("total_fee_vnd", 0)
             record["wms_shipment"] = primary_formatted
             if len(linked_list) > 1:
                 others = [
@@ -999,6 +1115,424 @@ async def fetch_wms_shipping_map_for_sfa_orders(
         cluster_members_by_cluster=cluster_members,
     )
     return {str(rec["order_id"]).upper(): rec for rec in fused if rec.get("order_id")}
+
+
+def _format_iso_date_vn(iso_date: str | None) -> str:
+    if not iso_date:
+        return ""
+    parts = iso_date.split("-")
+    if len(parts) == 3:
+        return f"{parts[2]}/{parts[1]}/{parts[0]}"
+    return iso_date
+
+
+def _format_vn_date_only(raw: Any) -> str:
+    dt_str = _format_vn_datetime(raw)
+    if not dt_str:
+        return ""
+    return dt_str.split(" ")[0]
+
+
+def build_stuck_shipping_audit(
+    *,
+    query: SfaShippingQuery,
+    sfa_shipping_rows: list[dict[str, Any]],
+    sfa_total_count: int,
+    sfa_total_value_vnd: float,
+    wms_by_sfa_rows: list[dict[str, Any]],
+    wms_in_transit_rows: list[dict[str, Any]],
+    wms_status_window_counts: dict[str, int],
+    sfa_status_by_order_id: dict[str, str],
+    cluster_members_by_cluster: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """Pure cross-DB reconciliation of stuck SFA `SHIPPING` orders vs live WMS `shipping_order`."""
+    by_src: dict[str, list[dict[str, Any]]] = {}
+    by_sid: dict[str, dict[str, Any]] = {}
+    for w in wms_by_sfa_rows:
+        sid = str(w.get("shipping_order_id") or "")
+        src = str(w.get("source_order_id") or "").upper()
+        if sid:
+            by_sid[sid] = w
+        if src:
+            by_src.setdefault(src, []).append(w)
+
+    cluster_map = cluster_members_by_cluster or {}
+    by_wms_status: dict[str, int] = {}
+    by_company: dict[str, int] = {}
+    by_carrier: dict[str, int] = {}
+    sync_mismatch_count = 0
+    sfa_items: list[dict[str, Any]] = []
+
+    for row in sfa_shipping_rows:
+        oid = str(row.get("order_id") or "")
+        oid_up = oid.upper()
+        cid = normalize_company_id(row.get("company_id"))
+        cluster_id = str(row.get("cluster_id") or "").strip() or None
+        ship_snap = row.get("shipping_snapshot") if isinstance(row.get("shipping_snapshot"), dict) else {}
+
+        candidates: dict[str, dict[str, Any]] = {}
+        for w in by_src.get(oid_up, []):
+            candidates[str(w.get("shipping_order_id") or w.get("id"))] = w
+        for snap_sid in _extract_snapshot_wms_shipment_ids(ship_snap):
+            if snap_sid in by_sid:
+                candidates[snap_sid] = by_sid[snap_sid]
+        if cluster_id:
+            for sib in cluster_map.get(cluster_id, []):
+                for w in by_src.get(sib.upper(), []):
+                    candidates[str(w.get("shipping_order_id") or w.get("id"))] = w
+
+        primary_wms = _select_primary_shipment(list(candidates.values())) if candidates else None
+        wms_status = str(primary_wms.get("status") or "").upper() if primary_wms else "NO_WMS_SHIPMENT"
+        carrier_code = (
+            str(primary_wms.get("carrier_code") or primary_wms.get("delivery_method") or "").upper()
+            if primary_wms
+            else str(ship_snap.get("carrierCode") or "").upper()
+        )
+        if query.carrier_filter and carrier_code != query.carrier_filter:
+            continue
+
+        carrier_name = format_carrier_label(carrier_code) if carrier_code else "Chưa chọn"
+        tracking_code = (primary_wms.get("tracking_code") or None) if primary_wms else None
+        wms_fee = round(_num(primary_wms.get("total_fee"))) if primary_wms else 0
+
+        by_wms_status[wms_status] = by_wms_status.get(wms_status, 0) + 1
+        by_company[cid] = by_company.get(cid, 0) + 1
+        by_carrier[carrier_name] = by_carrier.get(carrier_name, 0) + 1
+        if wms_status in {"DELIVERED", "CANCELLED", "RETURNED"}:
+            sync_mismatch_count += 1
+
+        cust_raw = str(row.get("customer_name") or "").strip() or "Khách B2B"
+        item: dict[str, Any] = {
+            "order_id": oid,
+            "date": _format_vn_date_only(row.get("created_at") or row.get("createdAt")),
+            "co": cid,
+            "cust": cust_raw[:42],
+            "amt": round(_num(row.get("total_amount"))),
+            "wms_st": wms_status,
+            "car": carrier_name,
+        }
+        if tracking_code and str(tracking_code).upper() != oid_up:
+            item["trk"] = str(tracking_code)
+        if wms_fee > 0:
+            item["fee"] = wms_fee
+        if cluster_id:
+            item["cls"] = cluster_id
+        sfa_items.append(item)
+
+    wms_transit_items: list[dict[str, Any]] = []
+    for w in wms_in_transit_rows:
+        src_oid = str(w.get("source_order_id") or "")
+        c_code = str(w.get("carrier_code") or w.get("delivery_method") or "").upper()
+        t_code = w.get("tracking_code") or None
+        w_item: dict[str, Any] = {
+            "order_id": src_oid,
+            "date": _format_vn_date_only(w.get("created_at") or w.get("createdAt")),
+            "co": normalize_company_id(w.get("company_id")),
+            "car": format_carrier_label(c_code),
+            "cust": str(w.get("recipient_name") or "").strip()[:42] or "Khách B2B",
+            "wms_st": str(w.get("status") or "IN_TRANSIT").upper(),
+        }
+        if t_code and str(t_code).upper() != src_oid.upper():
+            w_item["trk"] = str(t_code)
+        fee_v = round(_num(w.get("total_fee")))
+        if fee_v > 0:
+            w_item["fee"] = fee_v
+        sfa_st = sfa_status_by_order_id.get(src_oid.upper())
+        if sfa_st:
+            w_item["sfa_st"] = sfa_st
+        wms_transit_items.append(w_item)
+
+    # Human-readable filter window description
+    if query.from_date and query.cutoff_until_date:
+        window_label = f"Từ {_format_iso_date_vn(query.from_date)} đến {_format_iso_date_vn(query.cutoff_until_date)}"
+    elif query.cutoff_until_date:
+        prefix = "Lũy kế đến hết ngày" if query.cutoff_inclusive else "Lũy kế trước ngày"
+        window_label = f"{prefix} {_format_iso_date_vn(query.cutoff_until_date)}"
+    elif query.from_date:
+        window_label = f"Từ ngày {_format_iso_date_vn(query.from_date)} đến nay"
+    elif query.month_filter:
+        window_label = f"Tháng {query.month_filter}"
+    else:
+        window_label = "Lũy kế toàn bộ đến hiện tại"
+
+    effective_sfa_count = len(sfa_items) if query.carrier_filter else max(sfa_total_count, len(sfa_items))
+    effective_sfa_value = (
+        sum(int(i["amt"]) for i in sfa_items)
+        if query.carrier_filter
+        else round(sfa_total_value_vnd)
+    )
+
+    return {
+        "filter_window": window_label,
+        "from_date": query.from_date,
+        "cutoff_until_date": query.cutoff_until_date,
+        "cutoff_inclusive": query.cutoff_inclusive,
+        "sfa_shipping_total_count": effective_sfa_count,
+        "sfa_shipping_returned_count": len(sfa_items),
+        "sfa_shipping_total_value_vnd": effective_sfa_value,
+        "sfa_shipping_by_wms_status": dict(
+            sorted(by_wms_status.items(), key=lambda kv: kv[1], reverse=True)
+        ),
+        "sfa_shipping_by_company": dict(
+            sorted(by_company.items(), key=lambda kv: kv[1], reverse=True)
+        ),
+        "sfa_shipping_by_carrier": dict(
+            sorted(by_carrier.items(), key=lambda kv: kv[1], reverse=True)
+        ),
+        "sfa_wms_sync_mismatch_count": sync_mismatch_count,
+        "sync_reconciliation_note": (
+            f"Trong {effective_sfa_count} đơn SFA đang treo trạng thái SHIPPING ({window_label}), "
+            f"có {sync_mismatch_count} đơn đã sang trạng thái kết thúc bên WMS "
+            f"(DELIVERED={by_wms_status.get('DELIVERED', 0)}, "
+            f"CANCELLED={by_wms_status.get('CANCELLED', 0)}, "
+            f"RETURNED={by_wms_status.get('RETURNED', 0)}) nhưng chưa đồng bộ ngược về SFA; "
+            f"còn lại đang chờ/đang vận hành trên WMS "
+            f"(CREATED={by_wms_status.get('CREATED', 0)}, "
+            f"IN_TRANSIT={by_wms_status.get('IN_TRANSIT', 0)}, "
+            f"PICKING_UP={by_wms_status.get('PICKING_UP', 0)}, "
+            f"NO_WMS_SHIPMENT={by_wms_status.get('NO_WMS_SHIPMENT', 0)})."
+        ),
+        "wms_in_transit_total_count": int(wms_status_window_counts.get("IN_TRANSIT", len(wms_transit_items))),
+        "wms_created_count_in_window": int(wms_status_window_counts.get("CREATED", 0)),
+        "wms_picking_up_count_in_window": int(
+            wms_status_window_counts.get("PICKING_UP", 0) + wms_status_window_counts.get("PICKED_UP", 0)
+        ),
+        "wms_in_transit_orders": wms_transit_items[:40],
+        "sfa_shipping_orders": sfa_items[:75],
+    }
+
+
+async def _fetch_stuck_shipping_audit(
+    dbs: ExternalDbRegistry,
+    *,
+    q: SfaShippingQuery,
+    sfa_online: bool,
+    wms_online: bool,
+) -> dict[str, Any] | None:
+    """Query cross-DB stuck SFA `SHIPPING` orders + WMS `IN_TRANSIT` shipments within date/cutoff window."""
+    if not sfa_online and not wms_online:
+        return None
+
+    sfa_where = ["o.status = 'SHIPPING'"]
+    sfa_params: dict[str, Any] = {}
+    if q.company_filter:
+        sfa_where.append("UPPER(o.company_id) = :company")
+        sfa_params["company"] = q.company_filter
+    if q.is_long_chau_only:
+        sfa_where.append("(o.is_long_chau = TRUE OR o.order_id LIKE 'LC-%' OR o.order_id LIKE 'LCO-%')")
+    if q.from_date:
+        sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') >= CAST(:from_ts AS timestamp)')
+        sfa_params["from_ts"] = f"{q.from_date} 00:00:00"
+    if q.cutoff_until_date:
+        if q.cutoff_inclusive:
+            sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') <= CAST(:until_ts AS timestamp)')
+            sfa_params["until_ts"] = f"{q.cutoff_until_date} 23:59:59"
+        else:
+            sfa_where.append('(o."createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') < CAST(:until_ts AS timestamp)')
+            sfa_params["until_ts"] = f"{q.cutoff_until_date} 00:00:00"
+    elif q.month_filter:
+        sfa_where.append("TO_CHAR(o.\"createdAt\" AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM') = :mo")
+        sfa_params["mo"] = q.month_filter
+    sfa_where_sql = " AND ".join(sfa_where)
+
+    wms_where = ["(source_order_id LIKE 'SF-%' OR source_order_id LIKE 'LC-%' OR source_order_id LIKE 'LCO-%')"]
+    wms_params: dict[str, Any] = {}
+    if q.carrier_filter:
+        wms_where.append("UPPER(carrier_code) = :carrier")
+        wms_params["carrier"] = q.carrier_filter
+    if q.company_filter:
+        wms_where.append("UPPER(company_id) = :company")
+        wms_params["company"] = q.company_filter
+    if q.is_long_chau_only:
+        wms_where.append("(source_order_id LIKE 'LC-%' OR source_order_id LIKE 'LCO-%')")
+    if q.from_date:
+        wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') >= CAST(:from_ts AS timestamp)')
+        wms_params["from_ts"] = f"{q.from_date} 00:00:00"
+    if q.cutoff_until_date:
+        if q.cutoff_inclusive:
+            wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') <= CAST(:until_ts AS timestamp)')
+            wms_params["until_ts"] = f"{q.cutoff_until_date} 23:59:59"
+        else:
+            wms_where.append('("createdAt" AT TIME ZONE \'Asia/Ho_Chi_Minh\') < CAST(:until_ts AS timestamp)')
+            wms_params["until_ts"] = f"{q.cutoff_until_date} 00:00:00"
+    elif q.month_filter:
+        wms_where.append("TO_CHAR(\"createdAt\" AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM') = :mo")
+        wms_params["mo"] = q.month_filter
+    wms_where_sql = " AND ".join(wms_where)
+
+    sfa_shipping_rows: list[dict[str, Any]] = []
+    sfa_total_count = 0
+    sfa_total_value = 0.0
+    wms_in_transit_rows: list[dict[str, Any]] = []
+    wms_window_counts: dict[str, int] = {}
+
+    tasks: list[Any] = []
+    task_keys: list[str] = []
+    if sfa_online:
+        tasks.append(
+            dbs.query_rows(
+                "sfa",
+                f"""
+                SELECT COUNT(*) AS cnt, COALESCE(SUM(o.total_amount), 0) AS total_val
+                FROM "order" o
+                WHERE {sfa_where_sql}
+                """,
+                sfa_params,
+            )
+        )
+        task_keys.append("sfa_agg")
+        tasks.append(
+            dbs.query_rows(
+                "sfa",
+                f"""
+                SELECT o.order_id, o.cluster_id, o.company_id, o.status, o.total_amount,
+                       o.customer_snapshot->>'customerName' AS customer_name,
+                       o.shipping_snapshot, o."createdAt" AS created_at
+                FROM "order" o
+                WHERE {sfa_where_sql}
+                ORDER BY o."createdAt" ASC
+                LIMIT 100
+                """,
+                sfa_params,
+            )
+        )
+        task_keys.append("sfa_rows")
+    if wms_online:
+        tasks.append(
+            dbs.query_rows(
+                "wms",
+                f"""
+                SELECT status, COUNT(*) AS cnt
+                FROM shipping_order
+                WHERE {wms_where_sql}
+                  AND status IN ('IN_TRANSIT', 'CREATED', 'PICKING_UP', 'PICKED_UP')
+                GROUP BY 1
+                """,
+                wms_params,
+            )
+        )
+        task_keys.append("wms_agg")
+        tasks.append(
+            dbs.query_rows(
+                "wms",
+                f"""
+                SELECT id, shipping_order_id::text AS shipping_order_id, company_id,
+                       source_order_id, shipment_no, delivery_method, carrier_code,
+                       tracking_code, recipient_name, total_fee, status,
+                       "createdAt" AS created_at
+                FROM shipping_order
+                WHERE {wms_where_sql}
+                  AND status = 'IN_TRANSIT'
+                ORDER BY "createdAt" ASC
+                LIMIT 50
+                """,
+                wms_params,
+            )
+        )
+        task_keys.append("wms_transit")
+
+    batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+    for key, res in zip(task_keys, batch_results, strict=False):
+        if isinstance(res, Exception) or not isinstance(res, list):
+            continue
+        if key == "sfa_agg" and res:
+            sfa_total_count = int(_num(res[0].get("cnt")))
+            sfa_total_value = _num(res[0].get("total_val"))
+        elif key == "sfa_rows":
+            sfa_shipping_rows = res
+        elif key == "wms_agg":
+            for r in res:
+                st_k = str(r.get("status") or "").upper()
+                if st_k:
+                    wms_window_counts[st_k] = int(_num(r.get("cnt")))
+        elif key == "wms_transit":
+            wms_in_transit_rows = res
+
+    # Cross-join cluster siblings + WMS rows for stuck SFA orders, and SFA statuses for WMS IN_TRANSIT rows
+    cluster_members_map: dict[str, list[str]] = {}
+    found_clusters = list(
+        dict.fromkeys(str(r["cluster_id"]).strip() for r in sfa_shipping_rows if r.get("cluster_id"))
+    )
+    if found_clusters and sfa_online:
+        with contextlib.suppress(Exception):
+            sib_rows = await dbs.query_rows(
+                "sfa",
+                """
+                SELECT cluster_id, order_id
+                FROM "order"
+                WHERE cluster_id = ANY(:cids)
+                ORDER BY cluster_position ASC NULLS LAST, id ASC
+                """,
+                {"cids": found_clusters},
+            )
+            for s in sib_rows:
+                cluster_members_map.setdefault(str(s["cluster_id"]), []).append(str(s["order_id"]))
+
+    wms_by_sfa_rows: list[dict[str, Any]] = []
+    if wms_online and sfa_shipping_rows:
+        oids = list(
+            dict.fromkeys(
+                [
+                    *(str(r["order_id"]).upper() for r in sfa_shipping_rows if r.get("order_id")),
+                    *(oid.upper() for sibs in cluster_members_map.values() for oid in sibs),
+                ]
+            )
+        )
+        sids: list[str] = []
+        for r in sfa_shipping_rows:
+            for sid in _extract_snapshot_wms_shipment_ids(r.get("shipping_snapshot")):
+                if sid not in sids:
+                    sids.append(sid)
+        with contextlib.suppress(Exception):
+            wms_by_sfa_rows = await dbs.query_rows(
+                "wms",
+                """
+                SELECT id, shipping_order_id::text AS shipping_order_id, company_id,
+                       source_order_id, shipment_no, delivery_method, carrier_code,
+                       tracking_code, status, total_fee, "createdAt" AS created_at
+                FROM shipping_order
+                WHERE UPPER(source_order_id) = ANY(:oids)
+                   OR shipping_order_id::text = ANY(:sids)
+                ORDER BY shipment_no DESC, id DESC
+                """,
+                {"oids": oids, "sids": sids},
+            )
+
+    sfa_status_by_oid: dict[str, str] = {}
+    if sfa_online and wms_in_transit_rows:
+        transit_oids = list(
+            dict.fromkeys(
+                str(r["source_order_id"]).upper()
+                for r in wms_in_transit_rows
+                if r.get("source_order_id")
+            )
+        )
+        if transit_oids:
+            with contextlib.suppress(Exception):
+                st_rows = await dbs.query_rows(
+                    "sfa",
+                    """
+                    SELECT order_id, status
+                    FROM "order"
+                    WHERE UPPER(order_id) = ANY(:oids)
+                    """,
+                    {"oids": transit_oids},
+                )
+                for sr in st_rows:
+                    if sr.get("order_id"):
+                        sfa_status_by_oid[str(sr["order_id"]).upper()] = str(sr.get("status") or "").upper()
+
+    return build_stuck_shipping_audit(
+        query=q,
+        sfa_shipping_rows=sfa_shipping_rows,
+        sfa_total_count=sfa_total_count,
+        sfa_total_value_vnd=sfa_total_value,
+        wms_by_sfa_rows=wms_by_sfa_rows,
+        wms_in_transit_rows=wms_in_transit_rows,
+        wms_status_window_counts=wms_window_counts,
+        sfa_status_by_order_id=sfa_status_by_oid,
+        cluster_members_by_cluster=cluster_members_map,
+    )
 
 
 async def run_sfa_wms_shipping_lookup(
@@ -1472,9 +2006,25 @@ async def run_sfa_wms_shipping_lookup(
             if trk.upper() not in found_tracking:
                 not_found_codes.append(trk)
 
-    # 3. Also query unshipped APPROVED/SHIPPING SFA orders if requested or for overview context
+    # 3. Also query unshipped APPROVED/SHIPPING SFA orders if requested or for overview context,
+    #    OR run the full Cross-DB Stuck/Cumulative Shipping Audit when cutoff/stuck/IN_TRANSIT is requested!
+    needs_stuck_audit = not (q.is_targeted_lookup or q.driver_filter) and (
+        q.is_stuck_audit
+        or q.cutoff_until_date is not None
+        or q.from_date is not None
+        or q.status_filter == "IN_TRANSIT"
+    )
+    stuck_shipping_audit: dict[str, Any] | None = None
     unshipped_approved_sfa: list[dict[str, Any]] = []
-    if sfa_online and (q.status_filter == "UNSHIPPED" or not q.is_targeted_lookup):
+    if needs_stuck_audit:
+        with contextlib.suppress(Exception):
+            stuck_shipping_audit = await _fetch_stuck_shipping_audit(
+                dbs,
+                q=q,
+                sfa_online=sfa_online,
+                wms_online=wms_online,
+            )
+    elif sfa_online and (q.status_filter == "UNSHIPPED" or not q.is_targeted_lookup):
         with contextlib.suppress(Exception):
             unshipped_approved_sfa = await dbs.query_rows(
                 "sfa",
@@ -1667,6 +2217,11 @@ async def run_sfa_wms_shipping_lookup(
         if not_found_codes:
             payload["not_found_codes"] = not_found_codes
         payload["sfa_carrier_breakdown"] = formatted_carriers
+    elif stuck_shipping_audit is not None:
+        # Put stuck/in-transit audit FIRST with compact carrier breakdown so ALL rows fit with ZERO truncation!
+        payload["stuck_shipping_audit"] = stuck_shipping_audit
+        payload["total_sfa_wms_shipments"] = total_all_sfa_shipments
+        payload["sfa_carrier_breakdown"] = formatted_carriers
     else:
         payload["total_sfa_wms_shipments"] = total_all_sfa_shipments
         payload["sfa_carrier_breakdown"] = formatted_carriers
@@ -1708,6 +2263,12 @@ async def run_sfa_wms_shipping_lookup(
         summary = (
             f"Đối chiếu {len(matched_fused)} đơn SFA ↔ WMS"
             + (f" ({len(not_found_codes)} mã không tồn tại)" if not_found_codes else "")
+        )
+    elif stuck_shipping_audit is not None:
+        summary = (
+            f"Đối chiếu {stuck_shipping_audit['sfa_shipping_total_count']} đơn SFA treo SHIPPING "
+            f"& {stuck_shipping_audit['wms_in_transit_total_count']} vận đơn WMS IN_TRANSIT "
+            f"({stuck_shipping_audit['filter_window']})"
         )
     else:
         summary = (

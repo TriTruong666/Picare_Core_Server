@@ -9,6 +9,7 @@ from app.services.tools.enterprise_tools import (
 )
 from app.services.tools.entity_cards import detect_entity_lookup_intent
 from app.services.tools.sfa_wms_shipping import (
+    build_stuck_shipping_audit,
     extract_sfa_shipping_query,
     format_carrier_label,
     format_shipping_status,
@@ -364,12 +365,132 @@ def test_analytics_cards_suppresses_single_order_chart_but_builds_aggregate_carr
     assert len(agg_bundle.exports) == 1
 
 
+def test_stuck_shipping_cutoff_query_parsing_reconciliation_and_visuals():
+    prompt = (
+        "Liệt kê danh sách các mã đơn SFA đang treo trạng thái giao hàng "
+        "(SHIPPING / IN TRANSIT) lũy kế từ trước tới ngày 01/12/2026"
+    )
+    q = extract_sfa_shipping_query(prompt)
+    assert q.status_filter == "IN_TRANSIT"
+    assert q.cutoff_until_date == "2026-12-01"
+    assert q.cutoff_inclusive is True
+    assert q.month_filter is None
+    assert q.is_stuck_audit is True
+    assert "until:2026-12-01" in resolve_sfa_shipping_focus_bucket(prompt)
+    assert "stuck:1" in resolve_sfa_shipping_focus_bucket(prompt)
+
+    # Pure "trước ngày 01/12/2026" without "tới/đến/lũy kế" -> strict exclusive cutoff
+    q_strict = extract_sfa_shipping_query("Đơn SFA treo SHIPPING trước ngày 01/12/2026")
+    assert q_strict.cutoff_until_date == "2026-12-01"
+    assert q_strict.cutoff_inclusive is False
+    assert q_strict.is_stuck_audit is True
+
+    # Tool router selects sfa_wms_shipping cleanly for stuck shipping queries
+    plans = select_enterprise_tools(prompt)
+    assert [p.spec.name for p in plans] == ["sfa_wms_shipping"]
+
+    audit = build_stuck_shipping_audit(
+        query=q,
+        sfa_shipping_rows=[
+            {
+                "order_id": "SF-TH-160926-000004",
+                "cluster_id": None,
+                "company_id": "TH",
+                "status": "SHIPPING",
+                "total_amount": 3_200_000,
+                "customer_name": "Nhà Thuốc An Tâm",
+                "shipping_snapshot": {"carrierCode": "VIETTEL_POST"},
+                "created_at": "2026-09-16T04:00:00+00:00",
+            },
+            {
+                "order_id": "SF-PIC-280926-000003",
+                "cluster_id": None,
+                "company_id": "PIC",
+                "status": "SHIPPING",
+                "total_amount": 1_850_000,
+                "customer_name": "Phạm Thị Nga",
+                "shipping_snapshot": {"carrierCode": "247_EXPRESS"},
+                "created_at": "2026-09-28T04:00:00+00:00",
+            },
+        ],
+        sfa_total_count=2,
+        sfa_total_value_vnd=5_050_000,
+        wms_by_sfa_rows=[
+            {
+                "id": 1,
+                "shipping_order_id": "sid-1",
+                "source_order_id": "SF-TH-160926-000004",
+                "shipment_no": 1,
+                "carrier_code": "VIETTEL_POST",
+                "tracking_code": "152296687449",
+                "status": "DELIVERED",
+                "total_fee": 42_000,
+                "created_at": "2026-09-16T05:00:00+00:00",
+            },
+            {
+                "id": 2,
+                "shipping_order_id": "sid-2",
+                "source_order_id": "SF-PIC-280926-000003",
+                "shipment_no": 1,
+                "carrier_code": "247_EXPRESS",
+                "tracking_code": "SF-PIC-280926-000003",
+                "status": "IN_TRANSIT",
+                "total_fee": 35_000,
+                "created_at": "2026-09-28T05:00:00+00:00",
+            },
+        ],
+        wms_in_transit_rows=[
+            {
+                "source_order_id": "SF-PIC-280926-000003",
+                "company_id": "PIC",
+                "carrier_code": "247_EXPRESS",
+                "tracking_code": "SF-PIC-280926-000003",
+                "recipient_name": "Phạm Thị Nga",
+                "status": "IN_TRANSIT",
+                "total_fee": 35_000,
+                "created_at": "2026-09-28T05:00:00+00:00",
+            }
+        ],
+        wms_status_window_counts={"IN_TRANSIT": 1, "CREATED": 4, "PICKING_UP": 1},
+        sfa_status_by_order_id={"SF-PIC-280926-000003": "SHIPPING"},
+    )
+    assert audit["sfa_shipping_total_count"] == 2
+    assert audit["sfa_wms_sync_mismatch_count"] == 1
+    assert audit["sfa_shipping_by_wms_status"] == {"DELIVERED": 1, "IN_TRANSIT": 1}
+    assert audit["wms_in_transit_total_count"] == 1
+    assert audit["sfa_shipping_orders"][0]["order_id"] == "SF-TH-160926-000004"
+    assert audit["sfa_shipping_orders"][0]["trk"] == "152296687449"
+
+    tool_exec = EnterpriseToolExecution(
+        tool_name="sfa_wms_shipping",
+        source_db="wms",
+        label="SFA × WMS · Đơn vị Vận chuyển & Giao vận B2B",
+        status="success",
+        latency_ms=42,
+        data={"stuck_shipping_audit": audit, "sfa_carrier_breakdown": []},
+        summary="Đối chiếu 2 đơn SFA treo SHIPPING",
+    )
+    bundle = build_enterprise_visual_bundle(
+        message=prompt,
+        tool_results=[tool_exec],
+        response_mode="analytical_report",
+        has_entity_cards=False,
+    )
+    assert bundle.kpi_grid is not None
+    assert len(bundle.charts) == 1
+    assert bundle.charts[0]["chart_id"] == "sfa_stuck_by_wms_status"
+    assert len(bundle.exports) == 1
+    sheet_names = [s["name"] for s in bundle.exports[0]["sheets"]]
+    assert "Don_SFA_Treo_SHIPPING" in sheet_names
+    assert "Van_Don_WMS_IN_TRANSIT" in sheet_names
+
+
 def test_suite_e_includes_sfa_wms_shipping_eval_cases():
-    assert "(14)" in SUITE_E_NAME
-    assert len(SUITE_E_CASES) == 14
+    assert "(15)" in SUITE_E_NAME
+    assert len(SUITE_E_CASES) == 15
     shipping_cases = [
         c for c in SUITE_E_CASES if any("sfa_wms_shipping" in t for t in c.get("tags", []))
     ]
-    assert len(shipping_cases) == 2
+    assert len(shipping_cases) == 3
     assert format_carrier_label("247_EXPRESS") == "247 Express"
     assert format_shipping_status("DELIVERY_FAILED") == "Giao hàng thất bại"
