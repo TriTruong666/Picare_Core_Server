@@ -151,6 +151,18 @@ _HARD_BUSINESS_TASK_CUES: tuple[str, ...] = (
     "guardian",
     "so sánh sản phẩm",
     "thành phần",
+    "nhập hàng",
+    "nhap hang",
+    "kế hoạch nhập",
+    "ke hoach nhap",
+    "đặt po",
+    "dat po",
+    "liệt kê đơn",
+    "liet ke don",
+    "liệt kê các đơn",
+    "liet ke cac don",
+    "am+pm",
+    "ampm",
 )
 
 _SKU_OR_DOC_CODE_RE = re.compile(

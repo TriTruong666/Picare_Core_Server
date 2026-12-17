@@ -203,18 +203,20 @@ def _build_turn_questions(
         "needs_sfa_db": {
             "type": "noul",
             "instructions": (
-                "Does answering accurately require querying live Picare SFA B2B orders, shipping "
-                "carrier/delivery status of SFA orders, revenue, booking lag, sales team, or B2B "
-                "pharmacy/clinic customer database?"
+                "Does answering accurately require querying live Picare SFA B2B orders, brand-level "
+                "order listings or brand sales calculations (e.g. AM+PM, Sebamed, OPV, Easydew), "
+                "shipping carrier/delivery status of SFA orders, revenue, booking lag, sales team, "
+                "or B2B pharmacy/clinic customer database?"
             ),
         },
         "needs_wms_db": {
             "type": "noul",
             "instructions": (
                 "Does answering accurately require querying live Picare WMS warehouse inventory, "
-                "stock quantities, batch expiry dates, warehouse transfers, OR B2B/SFA shipping "
-                "orders, shipping carriers (Viettel Post, 247 Express, Self Delivery, Coach "
-                "Delivery), tracking codes, or delivery sessions?"
+                "stock quantities, brand/SKU purchase order (PO) replenishment planning, batch "
+                "expiry dates, warehouse transfers, OR B2B/SFA shipping orders, shipping carriers "
+                "(Viettel Post, 247 Express, Self Delivery, Coach Delivery), tracking codes, or "
+                "delivery sessions?"
             ),
         },
         "needs_office_finance_db": {
