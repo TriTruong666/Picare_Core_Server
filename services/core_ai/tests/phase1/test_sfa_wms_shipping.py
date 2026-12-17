@@ -507,8 +507,8 @@ def test_stuck_shipping_cutoff_query_parsing_reconciliation_and_visuals():
 
 
 def test_suite_e_includes_sfa_wms_shipping_eval_cases():
-    assert "(15)" in SUITE_E_NAME
-    assert len(SUITE_E_CASES) == 15
+    assert "(17)" in SUITE_E_NAME
+    assert len(SUITE_E_CASES) == 17
     shipping_cases = [
         c for c in SUITE_E_CASES if any("sfa_wms_shipping" in t for t in c.get("tags", []))
     ]
