@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
+
+ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 class ProviderError(Exception):
@@ -82,6 +84,9 @@ class LlmGenerationConfig:
     enable_web_search: bool = False
     timeout_seconds: float = 60.0
     chunk_idle_timeout_seconds: float = 25.0
+    function_declarations: tuple[dict[str, Any], ...] = ()
+    tool_executor: ToolExecutor | None = None
+    max_tool_rounds: int = 4
 
 
 @dataclass
@@ -94,6 +99,7 @@ class LlmStreamChunk:
     grounding_sources: list[GroundingSource] = field(default_factory=list)
     search_queries: list[str] = field(default_factory=list)
     fallback_notice: str | None = None
+    tool_event: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

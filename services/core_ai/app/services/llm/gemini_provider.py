@@ -86,6 +86,47 @@ def _is_minimal_thinking_unsupported(model_name: str) -> bool:
     )
 
 
+def _to_genai_schema(raw: dict[str, Any]) -> types.Schema:
+    type_name = str(raw.get("type") or "OBJECT").upper()
+    props_raw = raw.get("properties")
+    props = (
+        {str(k): _to_genai_schema(v) for k, v in props_raw.items() if isinstance(v, dict)}
+        if isinstance(props_raw, dict)
+        else None
+    )
+    items_raw = raw.get("items")
+    items = _to_genai_schema(items_raw) if isinstance(items_raw, dict) else None
+    enum_vals = [str(v) for v in raw["enum"]] if isinstance(raw.get("enum"), list) else None
+    required = [str(v) for v in raw["required"]] if isinstance(raw.get("required"), list) else None
+    return types.Schema(
+        type=types.Type(type_name),
+        description=str(raw["description"]) if raw.get("description") else None,
+        properties=props,
+        items=items,
+        enum=enum_vals,
+        required=required,
+    )
+
+
+def _build_genai_function_declarations(
+    specs: tuple[dict[str, Any], ...],
+) -> list[types.FunctionDeclaration]:
+    decls: list[types.FunctionDeclaration] = []
+    for spec in specs:
+        name = str(spec.get("name") or "").strip()
+        if not name:
+            continue
+        params = spec.get("parameters")
+        decls.append(
+            types.FunctionDeclaration(
+                name=name,
+                description=str(spec.get("description") or ""),
+                parameters=_to_genai_schema(params) if isinstance(params, dict) else None,
+            )
+        )
+    return decls
+
+
 def _to_genai_contents(messages: list[ChatMessageInput]) -> list[types.Content]:
     contents: list[types.Content] = []
     for msg in messages:
@@ -185,145 +226,246 @@ class GeminiProvider(BaseLlmProvider):
         config: LlmGenerationConfig,
     ) -> AsyncIterator[LlmStreamChunk]:
         is_gemma = _is_gemma_model(config.model_name)
-        tools: list[types.Tool] | None = None
-        if config.enable_web_search and not is_gemma:
-            tools = [types.Tool(google_search=types.GoogleSearch())]
+        use_fn_calling = bool(
+            config.function_declarations
+            and config.tool_executor is not None
+            and not is_gemma
+        )
+        fn_tools: list[types.Tool] | None = None
+        if use_fn_calling:
+            decls = _build_genai_function_declarations(config.function_declarations)
+            if decls:
+                fn_tools = [types.Tool(function_declarations=decls)]
+            else:
+                use_fn_calling = False
+
+        web_tools: list[types.Tool] | None = None
+        if not use_fn_calling and config.enable_web_search and not is_gemma:
+            web_tools = [types.Tool(google_search=types.GoogleSearch())]
 
         thinking_cfg = None if is_gemma else _build_thinking_config(config)
+        contents: list[types.Content] = _to_genai_contents(messages)
+        max_rounds = max(1, int(config.max_tool_rounds)) if use_fn_calling else 0
+        chunk_idle_timeout = max(5.0, float(config.chunk_idle_timeout_seconds or 25.0))
 
-        gen_config = types.GenerateContentConfig(
-            system_instruction=system_instruction or None,
-            temperature=config.temperature,
-            max_output_tokens=config.max_output_tokens,
-            thinking_config=thinking_cfg,
-            tools=tools,
-        )
-
-        contents: Any = _to_genai_contents(messages)
+        total_in = 0
+        total_out = 0
+        total_cached = 0
+        total_thought = 0
 
         try:
-            try:
-                stream = await asyncio.wait_for(
-                    self._client.aio.models.generate_content_stream(
-                        model=config.model_name,
-                        contents=contents,
-                        config=gen_config,
-                    ),
-                    timeout=config.timeout_seconds,
+            for round_idx in range(max_rounds + 1):
+                round_tool_config: types.ToolConfig | None = None
+                if use_fn_calling:
+                    # Keep fn_tools declared on the final synthesis round (required by Gemini API when
+                    # function_call/function_response already exist in contents) and force mode=NONE!
+                    round_tools = fn_tools
+                    if round_idx >= max_rounds:
+                        round_tool_config = types.ToolConfig(
+                            function_calling_config=types.FunctionCallingConfig(
+                                mode=types.FunctionCallingConfigMode.NONE,
+                            )
+                        )
+                else:
+                    round_tools = web_tools
+
+                gen_config = types.GenerateContentConfig(
+                    system_instruction=system_instruction or None,
+                    temperature=config.temperature,
+                    max_output_tokens=config.max_output_tokens,
+                    thinking_config=thinking_cfg,
+                    tools=round_tools,
+                    tool_config=round_tool_config,
                 )
-            except genai_errors.APIError as exc:
-                status_code = getattr(exc, "code", None)
-                lowered_err = str(exc).lower()
-                if (
-                    status_code == 400
-                    and (tools is not None or thinking_cfg is not None)
-                    and any(marker in lowered_err for marker in _FEATURE_UNSUPPORTED_MARKERS)
-                ):
-                    if "thinking level minimal" in lowered_err:
-                        logger.warning(
-                            "gemini_retrying_with_low_thinking",
-                            model=config.model_name,
-                            error=str(exc)[:180],
-                        )
-                        retry_cfg = types.GenerateContentConfig(
-                            system_instruction=system_instruction or None,
-                            temperature=config.temperature,
-                            max_output_tokens=config.max_output_tokens,
-                            thinking_config=types.ThinkingConfig(
-                                thinking_level=types.ThinkingLevel.LOW,
-                                include_thoughts=True if config.include_thoughts else None,
-                            ),
-                            tools=tools,
-                        )
-                    else:
-                        logger.warning(
-                            "gemini_retrying_without_optional_features",
-                            model=config.model_name,
-                            error=str(exc)[:180],
-                        )
-                        retry_cfg = types.GenerateContentConfig(
-                            system_instruction=system_instruction or None,
-                            temperature=config.temperature,
-                            max_output_tokens=config.max_output_tokens,
-                        )
+
+                try:
                     stream = await asyncio.wait_for(
                         self._client.aio.models.generate_content_stream(
                             model=config.model_name,
                             contents=contents,
-                            config=retry_cfg,
+                            config=gen_config,
                         ),
                         timeout=config.timeout_seconds,
                     )
-                else:
-                    raise
+                except genai_errors.APIError as exc:
+                    status_code = getattr(exc, "code", None)
+                    lowered_err = str(exc).lower()
+                    if (
+                        status_code == 400
+                        and (round_tools is not None or thinking_cfg is not None)
+                        and any(marker in lowered_err for marker in _FEATURE_UNSUPPORTED_MARKERS)
+                    ):
+                        if "thinking level minimal" in lowered_err:
+                            logger.warning(
+                                "gemini_retrying_with_low_thinking",
+                                model=config.model_name,
+                                error=str(exc)[:180],
+                            )
+                            retry_cfg = types.GenerateContentConfig(
+                                system_instruction=system_instruction or None,
+                                temperature=config.temperature,
+                                max_output_tokens=config.max_output_tokens,
+                                thinking_config=types.ThinkingConfig(
+                                    thinking_level=types.ThinkingLevel.LOW,
+                                    include_thoughts=True if config.include_thoughts else None,
+                                ),
+                                tools=round_tools,
+                            )
+                        else:
+                            logger.warning(
+                                "gemini_retrying_without_optional_features",
+                                model=config.model_name,
+                                error=str(exc)[:180],
+                            )
+                            retry_cfg = types.GenerateContentConfig(
+                                system_instruction=system_instruction or None,
+                                temperature=config.temperature,
+                                max_output_tokens=config.max_output_tokens,
+                            )
+                        stream = await asyncio.wait_for(
+                            self._client.aio.models.generate_content_stream(
+                                model=config.model_name,
+                                contents=contents,
+                                config=retry_cfg,
+                            ),
+                            timeout=config.timeout_seconds,
+                        )
+                    else:
+                        raise
 
-            chunk_idle_timeout = max(5.0, float(config.chunk_idle_timeout_seconds or 25.0))
-            stream_iter = stream.__aiter__()
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(
-                        stream_iter.__anext__(),
-                        timeout=chunk_idle_timeout,
+                stream_iter = stream.__aiter__()
+                raw_model_parts: list[types.Part] = []
+                round_usage: LlmUsage | None = None
+
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            stream_iter.__anext__(),
+                            timeout=chunk_idle_timeout,
+                        )
+                    except StopAsyncIteration:
+                        break
+
+                    delta_parts: list[str] = []
+                    thought_parts: list[str] = []
+                    is_thinking_chunk = False
+                    finish_reason: str | None = None
+                    grounding_sources: list[GroundingSource] = []
+                    search_queries: list[str] = []
+
+                    candidates = getattr(chunk, "candidates", None) or []
+                    if candidates:
+                        cand = candidates[0]
+                        content = getattr(cand, "content", None)
+                        parts = getattr(content, "parts", None) if content else None
+                        if parts:
+                            for part in parts:
+                                if use_fn_calling:
+                                    raw_model_parts.append(part)
+                                if getattr(part, "function_call", None) is not None:
+                                    continue
+                                text = getattr(part, "text", None)
+                                if getattr(part, "thought", False):
+                                    is_thinking_chunk = True
+                                    if text:
+                                        thought_parts.append(text)
+                                elif text:
+                                    delta_parts.append(text)
+                        raw_finish = getattr(cand, "finish_reason", None)
+                        if raw_finish is not None:
+                            finish_reason = str(raw_finish)
+                        grounding_sources, search_queries = _extract_grounding(cand)
+
+                    usage_meta = getattr(chunk, "usage_metadata", None)
+                    if usage_meta is not None:
+                        round_usage = LlmUsage(
+                            input_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
+                            output_tokens=int(getattr(usage_meta, "candidates_token_count", 0) or 0),
+                            cached_tokens=int(
+                                getattr(usage_meta, "cached_content_token_count", 0) or 0
+                            ),
+                            thought_tokens=int(getattr(usage_meta, "thoughts_token_count", 0) or 0),
+                        )
+
+                    cumulative_usage = (
+                        LlmUsage(
+                            input_tokens=total_in + round_usage.input_tokens,
+                            output_tokens=total_out + round_usage.output_tokens,
+                            cached_tokens=total_cached + round_usage.cached_tokens,
+                            thought_tokens=total_thought + round_usage.thought_tokens,
+                        )
+                        if round_usage is not None
+                        else None
                     )
-                except StopAsyncIteration:
+
+                    if (
+                        delta_parts
+                        or thought_parts
+                        or is_thinking_chunk
+                        or cumulative_usage
+                        or finish_reason
+                        or grounding_sources
+                        or search_queries
+                    ):
+                        yield LlmStreamChunk(
+                            delta="".join(delta_parts),
+                            thought_delta="".join(thought_parts),
+                            is_thinking=is_thinking_chunk,
+                            usage=cumulative_usage,
+                            finish_reason=finish_reason,
+                            grounding_sources=grounding_sources,
+                            search_queries=search_queries,
+                        )
+
+                if round_usage is not None:
+                    total_in += round_usage.input_tokens
+                    total_out += round_usage.output_tokens
+                    total_cached += round_usage.cached_tokens
+                    total_thought += round_usage.thought_tokens
+
+                fc_parts = [
+                    p
+                    for p in raw_model_parts
+                    if getattr(p, "function_call", None) is not None
+                ]
+                if not fc_parts or config.tool_executor is None or round_idx >= max_rounds:
                     break
 
-                delta_parts: list[str] = []
-                thought_parts: list[str] = []
-                is_thinking_chunk = False
-                finish_reason: str | None = None
-                grounding_sources: list[GroundingSource] = []
-                search_queries: list[str] = []
-
-                candidates = getattr(chunk, "candidates", None) or []
-                if candidates:
-                    cand = candidates[0]
-                    content = getattr(cand, "content", None)
-                    parts = getattr(content, "parts", None) if content else None
-                    if parts:
-                        for part in parts:
-                            text = getattr(part, "text", None)
-                            if getattr(part, "thought", False):
-                                is_thinking_chunk = True
-                                if text:
-                                    thought_parts.append(text)
-                            elif text:
-                                delta_parts.append(text)
-                    raw_finish = getattr(cand, "finish_reason", None)
-                    if raw_finish is not None:
-                        finish_reason = str(raw_finish)
-                    grounding_sources, search_queries = _extract_grounding(cand)
-
-                usage: LlmUsage | None = None
-                usage_meta = getattr(chunk, "usage_metadata", None)
-                if usage_meta is not None:
-                    usage = LlmUsage(
-                        input_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
-                        output_tokens=int(getattr(usage_meta, "candidates_token_count", 0) or 0),
-                        cached_tokens=int(
-                            getattr(usage_meta, "cached_content_token_count", 0) or 0
-                        ),
-                        thought_tokens=int(getattr(usage_meta, "thoughts_token_count", 0) or 0),
-                    )
-
-                if (
-                    delta_parts
-                    or thought_parts
-                    or is_thinking_chunk
-                    or usage
-                    or finish_reason
-                    or grounding_sources
-                    or search_queries
-                ):
+                # Preserve exact raw model parts (including Gemini 3.x thought_signature!)
+                contents.append(types.Content(role="model", parts=raw_model_parts))
+                fn_response_parts: list[types.Part] = []
+                for fc_part in fc_parts:
+                    fc = fc_part.function_call
+                    fn_name = str(getattr(fc, "name", "") or "")
+                    fn_args = dict(getattr(fc, "args", None) or {})
                     yield LlmStreamChunk(
-                        delta="".join(delta_parts),
-                        thought_delta="".join(thought_parts),
-                        is_thinking=is_thinking_chunk,
-                        usage=usage,
-                        finish_reason=finish_reason,
-                        grounding_sources=grounding_sources,
-                        search_queries=search_queries,
+                        tool_event={
+                            "phase": "call",
+                            "name": fn_name,
+                            "args": fn_args,
+                        }
                     )
+                    try:
+                        fn_res = await config.tool_executor(fn_name, fn_args)
+                    except Exception as tool_exc:  # noqa: BLE001
+                        logger.warning(
+                            "gemini_function_tool_failed",
+                            tool=fn_name,
+                            error=str(tool_exc)[:220],
+                        )
+                        fn_res = {"ok": False, "error": str(tool_exc)[:240]}
+                    yield LlmStreamChunk(
+                        tool_event={
+                            "phase": "result",
+                            "name": fn_name,
+                            "args": fn_args,
+                            "result": fn_res,
+                        }
+                    )
+                    fn_response_parts.append(
+                        types.Part.from_function_response(name=fn_name, response=fn_res)
+                    )
+                contents.append(types.Content(role="user", parts=fn_response_parts))
         except TimeoutError as exc:
             raise ProviderRetryableError(
                 f"Gemini stream quá thời gian chờ ({config.chunk_idle_timeout_seconds}s).",
