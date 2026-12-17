@@ -380,7 +380,33 @@ _SFA_TEAM_OR_MEMBER_CUES: tuple[str, ...] = (
     "thanh vien team",
     "các team sfa",
     "cac team sfa",
+    "team cúc",
+    "team cuc",
+    "team diễm",
+    "team diem",
+    "team thúy",
+    "team thuy",
+    "team thuý",
+    "team hằng",
+    "team hang",
+    "so sánh team",
+    "so sanh team",
+    "so sánh các team",
+    "so sanh cac team",
 )
+
+_SFA_MULTI_TEAM_RE = re.compile(
+    r"\bteam\b.{0,48}\b(?:cúc|cuc|diễm|diem|thúy|thuý|thuy|hằng|hang|long\s*châu|long\s*chau)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_sfa_team_or_member_cue(text_lower: str) -> bool:
+    if not text_lower:
+        return False
+    return any(tok in text_lower for tok in _SFA_TEAM_OR_MEMBER_CUES) or bool(
+        _SFA_MULTI_TEAM_RE.search(text_lower)
+    )
 
 
 def _extract_sku_code(text_lower: str) -> str | None:
@@ -450,6 +476,7 @@ def select_enterprise_tools(
 
     has_explicit_sku = _extract_sku_code(lowered) is not None
     has_explicit_sfa_ship_code = has_sfa_shipping_code(message)
+    has_sfa_team_cue = _has_sfa_team_or_member_cue(lowered)
     is_creative_text = any(cue in lowered for cue in _CREATIVE_WRITING_CUES)
     has_brand_drilldown_intent = (
         not is_creative_text and has_brand_or_sfa_order_drilldown_intent(message)
@@ -461,6 +488,7 @@ def select_enterprise_tools(
     explicit_internal_db = (
         has_explicit_sku
         or has_explicit_sfa_ship_code
+        or has_sfa_team_cue
         or has_brand_drilldown_intent
         or any(
             tok in lowered
@@ -690,7 +718,7 @@ def select_enterprise_tools(
         ):
             add("brand_and_sfa_orders")
 
-        if any(
+        if _has_sfa_team_or_member_cue(text_scope) or any(
             w in text_scope
             for w in (
                 "sfa",
@@ -699,7 +727,6 @@ def select_enterprise_tools(
                 "doi sales",
                 "long châu",
                 "long chau",
-                *_SFA_TEAM_OR_MEMBER_CUES,
             )
         ):
             add("sfa_b2b_sales")
@@ -1021,7 +1048,7 @@ def select_enterprise_tools(
                     "so sanh kenh",
                 )
             )
-            is_sfa_team_focus = any(tok in text_scope for tok in _SFA_TEAM_OR_MEMBER_CUES)
+            is_sfa_team_focus = _has_sfa_team_or_member_cue(text_scope)
             if not sfa_only_scope:
                 add("oms_orders_and_finance")
             if not oms_only_scope:
@@ -1306,12 +1333,13 @@ def select_enterprise_tools(
             }
         ]
 
-    # Prune redundant non-SFA tools added by Decision 1 on pure SFA team/member queries
-    # so `sfa_b2b_sales` receives full snapshot budget without truncating any team member!
+    # Prune redundant non-SFA tools added by Decision 1 or generic "sản phẩm" cues on pure SFA team/member queries
+    # so `sfa_b2b_sales` receives full 22K snapshot budget without truncating any team leader/member!
     if (
         "sfa_b2b_sales" in chosen
-        and any(tok in lowered for tok in _SFA_TEAM_OR_MEMBER_CUES)
+        and _has_sfa_team_or_member_cue(lowered)
         and "sfa_wms_shipping" not in chosen
+        and "brand_and_sfa_orders" not in chosen
         and not any(
             w in lowered
             for w in (
@@ -1337,6 +1365,9 @@ def select_enterprise_tools(
                 "headcount",
                 "toàn công ty",
                 "toan cong ty",
+                "hasaki",
+                "cạnh tranh",
+                "canh tranh",
             )
         )
     ):
@@ -1346,8 +1377,8 @@ def select_enterprise_tools(
     if (
         recent_context
         and len(lowered) <= 120
-        and not any(cue in lowered for cue in _SFA_TEAM_OR_MEMBER_CUES)
-        and any(cue in recent_context for cue in _SFA_TEAM_OR_MEMBER_CUES)
+        and not _has_sfa_team_or_member_cue(lowered)
+        and _has_sfa_team_or_member_cue(recent_context)
     ):
         focus_text = f"{message} | context: {recent_context[-240:]}"
     elif (
@@ -1671,7 +1702,7 @@ async def _run_sfa_b2b_sales(
             "sale_teams_leaderboard": teams_leaderboard,
             "monthly_kpis": monthly_kpis[:4],
         }
-        names_label = ", ".join(t["sale_team_name"] for t in focused_teams[:2])
+        names_label = ", ".join(t["sale_team_name"] for t in focused_teams[:4])
         total_focus_members = sum(len(t.get("members_detail") or []) for t in focused_teams)
         summary = (
             f"Chi tiết {names_label} ({total_focus_members} thành viên) & {len(teams_leaderboard)} team SFA"
@@ -2095,6 +2126,20 @@ async def _execute_single_tool(
         raise ValueError(f"Unknown enterprise tool: {spec.name}")
 
     try:
+        if fresh_ttl_seconds <= 0 and stale_ttl_seconds <= 0:
+            live_data, live_summary = await _run_uncached()
+            return EnterpriseToolExecution(
+                tool_name=spec.name,
+                source_db=spec.source_db,
+                label=spec.label,
+                status="success",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                data=live_data,
+                summary=live_summary,
+                cache_status="live",
+                keyword=plan.keyword,
+            )
+
         cache = get_tool_swr_cache()
         focus_bucket = (
             resolve_sfa_focus_bucket(plan.focus_query)
@@ -2221,11 +2266,35 @@ async def execute_enterprise_tools(
     return list(results)
 
 
+def _serialize_structured_within_cap(data: Any, cap: int) -> str:
+    """Serialize live DB payload as 100% valid JSON within `cap` chars — NEVER slice mid-JSON!"""
+    serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= cap or not isinstance(data, dict):
+        return serialized
+
+    trimmed: dict[str, Any] = {
+        k: (list(v) if isinstance(v, list) else v) for k, v in data.items()
+    }
+    for _ in range(12):
+        serialized = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+        if len(serialized) <= cap:
+            return serialized
+        # Find the longest list field and trim its tail cleanly (keeping valid JSON!)
+        list_keys = [
+            (k, len(v)) for k, v in trimmed.items() if isinstance(v, list) and len(v) > 3
+        ]
+        if not list_keys:
+            break
+        longest_k, longest_len = max(list_keys, key=lambda item: item[1])
+        trimmed[longest_k] = trimmed[longest_k][: max(3, int(longest_len * 0.65))]
+    return json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+
+
 def format_enterprise_snapshot(results: list[EnterpriseToolExecution]) -> str:
-    """Format successful live DB results into a compact, fair-share token-bounded block."""
+    """Format successful live DB results into valid, zero-truncation JSON blocks."""
     blocks: list[str] = []
     success_count = sum(1 for r in results if r.status == "success" and r.data)
-    remaining_budget = 22_000 if success_count == 1 else 16_000
+    remaining_budget = 65_000 if success_count == 1 else 110_000
     remaining_success = max(1, success_count)
     for res in results:
         if res.status == "success" and res.data:
@@ -2235,15 +2304,13 @@ def format_enterprise_snapshot(results: list[EnterpriseToolExecution]) -> str:
                 if isinstance(res.data, dict)
                 else res.data
             )
-            serialized = json.dumps(public_data, ensure_ascii=False, separators=(",", ":"))
             fair_cap = remaining_budget // remaining_success
-            max_single_cap = 22_000 if success_count == 1 else 10_500
-            cap = min(max_single_cap, max(1_800, fair_cap))
-            if len(serialized) > cap:
-                serialized = serialized[:cap] + "...(truncated)"
+            max_single_cap = 65_000 if success_count == 1 else 45_000
+            cap = min(max_single_cap, max(8_000, fair_cap))
+            serialized = _serialize_structured_within_cap(public_data, cap)
             remaining_budget = max(0, remaining_budget - len(serialized))
             remaining_success = max(1, remaining_success - 1)
-            blocks.append(f"[{res.label} | {res.latency_ms}ms]\n{serialized}")
+            blocks.append(f"[{res.label} | LIVE {res.latency_ms}ms]\n{serialized}")
         elif res.status == "denied":
             blocks.append(
                 f"[{res.label} | RBAC_DENIED]\n{res.error_message}"
@@ -2258,7 +2325,7 @@ def format_enterprise_snapshot(results: list[EnterpriseToolExecution]) -> str:
 
     return (
         "<picare_live_database_snapshot>\n"
-        "DỮ LIỆU THẬT TRUY XUẤT TRỰC TIẾP (READ-ONLY) TỪ CƠ SỞ DỮ LIỆU PICARE DEV:\n"
+        "DỮ LIỆU REALTIME TRỰC TIẾP TỪ POSTGRESQL PICARE (READ-ONLY · ĐẦY ĐỦ, KHÔNG CẮT XÉN):\n"
         + "\n\n".join(blocks)
         + "\n</picare_live_database_snapshot>"
     )

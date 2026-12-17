@@ -45,6 +45,11 @@ _SFA_MEMBER_DETAIL_CUES: tuple[str, ...] = (
     "so sanh team",
     "so sanh cac team",
     "chi tiet team",
+    "chiet khau",
+    "khuyen mai",
+    "ctkm",
+    "hang tang",
+    "qua tang",
 )
 
 _MONTH_RE = re.compile(r"(?:thang|tháng|t)\s*0?(\d{1,2})(?:\s*[/\-]\s*(20\d{2}))?", re.IGNORECASE)
@@ -170,17 +175,20 @@ def _extract_name_aliases(display_name: str) -> list[str]:
         if len(last_two) >= 4 and last_two not in aliases:
             aliases.append(last_two)
     # Single distinctive given name when team specifically uses it (e.g. "cuc", "diem", "thuy", "hang", "denti")
-    if len(parts) == 1 and len(parts[0]) >= 3 and parts[0] not in aliases:
-        aliases.append(parts[0])
+    if len(parts) == 1 and len(parts[0]) >= 3:
+        if parts[0] not in aliases:
+            aliases.append(parts[0])
+        if folded.startswith("team ") and f"team {parts[0]}" not in aliases:
+            aliases.append(f"team {parts[0]}")
     return aliases
 
 
 def _alias_matches_query(alias: str, folded_query: str) -> bool:
     if not alias or not folded_query:
         return False
-    # Require word boundary match so "thu" does not match inside "doanh thu" or "thuc thu"!
-    if alias in {"thu", "tam", "nam", "an"}:
-        # Short common Vietnamese syllables must appear with full 2-word name or honorific
+    # Require word boundary match so "thu" ("doanh thu") & "hang" ("khách hàng", "đơn hàng") never false-match!
+    if alias in {"thu", "tam", "nam", "an", "hang"}:
+        # Short common Vietnamese words must appear with full 2-word name or honorific (e.g. "chi hang", "team hang", "trinh hang")
         return False
     return bool(re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", folded_query))
 
@@ -412,6 +420,60 @@ async def fetch_sfa_team_and_member_analytics(
         ORDER BY 3 DESC, 4 DESC
         """,
     )
+    requested_month_early = _extract_requested_month(focus_query)
+    promo_month_sql = (
+        "AND TO_CHAR(o.\"createdAt\" AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM') = :req_mo"
+        if requested_month_early
+        else ""
+    )
+    promo_params = {"req_mo": requested_month_early} if requested_month_early else {}
+    # Team-level product discount (PERCENT), order discount & gift promotion (GIFT/is_gift) usage
+    team_discount_promo_task = dbs.query_rows(
+        "sfa",
+        f"""
+        WITH order_stats AS (
+            SELECT wt.sale_team_id::text AS sale_team_id,
+                   o.order_id,
+                   COALESCE(o.order_discount_amount, 0) AS order_discount_amount,
+                   COALESCE(o.total_amount, 0) AS total_amount,
+                   BOOL_OR(COALESCE(od.line_item_discount_amount, 0) > 0 AND od.is_gift IS DISTINCT FROM TRUE) AS has_product_discount,
+                   BOOL_OR(COALESCE(o.order_discount_amount, 0) > 0) AS has_order_discount,
+                   BOOL_OR(od.is_gift IS TRUE) AS has_gift_promo,
+                   SUM(CASE WHEN od.is_gift IS DISTINCT FROM TRUE THEN 1 ELSE 0 END) AS paid_lines,
+                   SUM(CASE WHEN od.is_gift IS DISTINCT FROM TRUE AND COALESCE(od.line_item_discount_amount, 0) > 0 THEN 1 ELSE 0 END) AS discounted_lines,
+                   SUM(CASE WHEN od.is_gift IS DISTINCT FROM TRUE THEN COALESCE(od.quantity, 0) ELSE 0 END) AS paid_qty,
+                   SUM(CASE WHEN od.is_gift IS TRUE THEN COALESCE(od.quantity, 0) ELSE 0 END) AS gift_qty,
+                   SUM(CASE WHEN od.is_gift IS DISTINCT FROM TRUE THEN COALESCE(od.line_item_amount, 0) ELSE 0 END) AS line_gross_vnd,
+                   SUM(CASE WHEN od.is_gift IS DISTINCT FROM TRUE THEN COALESCE(od.line_item_discount_amount, 0) ELSE 0 END) AS line_disc_vnd,
+                   SUM(CASE WHEN od.is_gift IS TRUE THEN COALESCE(od.quantity, 0) * COALESCE(od.unit_list_price, 0) ELSE 0 END) AS gift_list_value_vnd
+            FROM "order" o
+            INNER JOIN working_team wt ON wt.working_team_id = o.working_team_id
+            LEFT JOIN order_detail od ON od.order_id = o.order_id
+            WHERE o.status <> 'CANCELLED'
+              AND wt.sale_team_id IS NOT NULL
+              {promo_month_sql}
+            GROUP BY 1, 2, 3, 4
+        )
+        SELECT sale_team_id,
+               COUNT(*) AS active_orders,
+               COUNT(*) FILTER (WHERE has_product_discount) AS orders_with_product_discount,
+               COUNT(*) FILTER (WHERE has_order_discount) AS orders_with_order_discount,
+               COUNT(*) FILTER (WHERE has_gift_promo) AS orders_with_gift_promo,
+               COUNT(*) FILTER (WHERE has_product_discount OR has_order_discount OR has_gift_promo) AS orders_with_any_promo,
+               SUM(paid_lines)::bigint AS paid_lines,
+               SUM(discounted_lines)::bigint AS discounted_lines,
+               SUM(paid_qty)::bigint AS paid_qty,
+               SUM(gift_qty)::bigint AS gift_qty,
+               ROUND(SUM(line_gross_vnd)::numeric, 0) AS line_gross_vnd,
+               ROUND(SUM(line_disc_vnd)::numeric, 0) AS product_discount_vnd,
+               ROUND(SUM(order_discount_amount)::numeric, 0) AS order_discount_vnd,
+               ROUND(SUM(gift_list_value_vnd)::numeric, 0) AS gift_list_value_vnd,
+               ROUND(SUM(total_amount)::numeric, 0) AS net_gmv_vnd
+        FROM order_stats
+        GROUP BY 1
+        """,
+        promo_params,
+    )
 
     (
         teams_rows,
@@ -420,6 +482,7 @@ async def fetch_sfa_team_and_member_analytics(
         tracking_rows,
         gmv_rows,
         cash_rows,
+        discount_promo_rows,
     ) = await asyncio.gather(
         teams_task,
         members_task,
@@ -427,6 +490,7 @@ async def fetch_sfa_team_and_member_analytics(
         member_tracking_task,
         member_gmv_task,
         member_cash_task,
+        team_discount_promo_task,
     )
 
     # Collect every user_id & fallback note for 100% human name resolution
@@ -651,10 +715,61 @@ async def fetch_sfa_team_and_member_analytics(
         members_by_team=members_by_team,
     )
 
+    # Build standardized discount & promotion metrics per team
+    discount_promo_by_tid: dict[str, dict[str, Any]] = {}
+    for dr in discount_promo_rows:
+        tid = str(dr.get("sale_team_id") or "")
+        if not tid:
+            continue
+        act_ord = int(_num(dr.get("active_orders")))
+        ord_prod_disc = int(_num(dr.get("orders_with_product_discount")))
+        ord_order_disc = int(_num(dr.get("orders_with_order_discount")))
+        ord_gift = int(_num(dr.get("orders_with_gift_promo")))
+        ord_any = int(_num(dr.get("orders_with_any_promo")))
+        ord_full_price = max(0, act_ord - ord_any)
+        paid_lines = int(_num(dr.get("paid_lines")))
+        disc_lines = int(_num(dr.get("discounted_lines")))
+        paid_qty = int(_num(dr.get("paid_qty")))
+        gift_qty = int(_num(dr.get("gift_qty")))
+        total_outflow_qty = paid_qty + gift_qty
+        line_gross = int(round(_num(dr.get("line_gross_vnd"))))
+        prod_disc_vnd = int(round(_num(dr.get("product_discount_vnd"))))
+        order_disc_vnd = int(round(_num(dr.get("order_discount_vnd"))))
+        gift_list_vnd = int(round(_num(dr.get("gift_list_value_vnd"))))
+        total_benefit_vnd = prod_disc_vnd + order_disc_vnd + gift_list_vnd
+        total_list_base_vnd = line_gross + gift_list_vnd
+        discount_promo_by_tid[tid] = {
+            "scope": requested_month_early or "all_time",
+            "active_orders": act_ord,
+            "orders_with_product_discount": ord_prod_disc,
+            "product_discount_order_rate_pct": round((ord_prod_disc * 100.0) / act_ord, 1) if act_ord > 0 else 0.0,
+            "orders_with_order_discount": ord_order_disc,
+            "orders_with_gift_promo": ord_gift,
+            "gift_promo_order_rate_pct": round((ord_gift * 100.0) / act_ord, 1) if act_ord > 0 else 0.0,
+            "orders_with_any_promo": ord_any,
+            "any_promo_order_rate_pct": round((ord_any * 100.0) / act_ord, 1) if act_ord > 0 else 0.0,
+            "full_price_orders": ord_full_price,
+            "full_price_order_rate_pct": round((ord_full_price * 100.0) / act_ord, 1) if act_ord > 0 else 0.0,
+            "paid_lines": paid_lines,
+            "discounted_lines": disc_lines,
+            "discounted_line_rate_pct": round((disc_lines * 100.0) / paid_lines, 1) if paid_lines > 0 else 0.0,
+            "paid_qty": paid_qty,
+            "gift_qty": gift_qty,
+            "gift_unit_share_pct": round((gift_qty * 100.0) / total_outflow_qty, 1) if total_outflow_qty > 0 else 0.0,
+            "line_gross_vnd": line_gross,
+            "product_discount_vnd": prod_disc_vnd,
+            "product_discount_value_rate_pct": round((prod_disc_vnd * 100.0) / line_gross, 1) if line_gross > 0 else 0.0,
+            "order_discount_vnd": order_disc_vnd,
+            "gift_list_value_vnd": gift_list_vnd,
+            "total_promo_benefit_vnd": total_benefit_vnd,
+            "effective_total_promo_rate_pct": round((total_benefit_vnd * 100.0) / total_list_base_vnd, 1) if total_list_base_vnd > 0 else 0.0,
+        }
+
     # Build compact all-teams leaderboard (ALL 10 teams!)
     all_teams_leaderboard: list[dict[str, Any]] = []
     for tid, tmeta in team_meta_by_id.items():
         tot = _finalize_totals(team_totals_by_id.get(tid, _empty_totals()))
+        dp = discount_promo_by_tid.get(tid)
         m_dict = team_monthly_by_id.get(tid, {})
         recent_months_compact: dict[str, dict[str, Any]] = {}
         months_to_show = list(dict.fromkeys(([requested_month] if requested_month else []) + latest_months))
@@ -678,6 +793,16 @@ async def fetch_sfa_team_and_member_analytics(
                     "net_rev_vnd": tot["net_recognized_revenue_vnd"],
                     "gmv_vnd": tot["gross_order_value_vnd"],
                     "orders": tot["recognized_orders"],
+                    **(
+                        {
+                            "prod_disc_ord_pct": dp["product_discount_order_rate_pct"],
+                            "gift_ord_pct": dp["gift_promo_order_rate_pct"],
+                            "any_promo_ord_pct": dp["any_promo_order_rate_pct"],
+                            "eff_promo_val_pct": dp["effective_total_promo_rate_pct"],
+                        }
+                        if dp
+                        else {}
+                    ),
                 }
             )
         else:
@@ -691,6 +816,7 @@ async def fetch_sfa_team_and_member_analytics(
                     "total_cash_vnd": tot["collected_cash_vnd"],
                     "total_orders": tot["recognized_orders"],
                     "total_commission_vnd": tot["commission_vnd"],
+                    **({"discount_promo": dp} if dp else {}),
                     "recent_months": recent_months_compact,
                 }
             )
@@ -738,10 +864,14 @@ async def fetch_sfa_team_and_member_analytics(
         reverse=True,
     )
 
-    # Deep drill-down for focused team(s) (pipeline + top customers + top products + full per-member monthly!)
+    # Deep drill-down for focused team(s) (pipeline + top customers + top products + full per-member monthly + discounts!)
     focused_teams_detail: list[dict[str, Any]] = []
     if focused_team_ids:
-        target_tids = focused_team_ids[:3]
+        target_tids = focused_team_ids[:4]
+        is_multi_team_compare = len(target_tids) >= 2
+        member_months_cap = 2 if is_multi_team_compare else 5
+        team_months_cap = 3 if is_multi_team_compare else 5
+        top_n_cap = 3 if is_multi_team_compare else 5
         pipeline_task = dbs.query_rows(
             "sfa",
             """
@@ -854,7 +984,7 @@ async def fetch_sfa_team_and_member_analytics(
                     "commission_vnd": m_vals["commission_vnd"],
                 }
                 for ym, m_vals in sorted(team_monthly_by_id.get(tid, {}).items(), reverse=True)
-            ][:5]
+            ][:team_months_cap]
 
             detailed_members: list[dict[str, Any]] = []
             for m in members_by_team.get(tid, []):
@@ -877,7 +1007,7 @@ async def fetch_sfa_team_and_member_analytics(
                         "units": row["units_sold"],
                         **({"ret": row["returned_amount_vnd"]} if row["returned_amount_vnd"] > 0 else {}),
                     }
-                    for row in member_monthly_by_key.get((tid, uid), [])[:5]
+                    for row in member_monthly_by_key.get((tid, uid), [])[:member_months_cap]
                 ]
                 detailed_members.append(
                     {
@@ -906,20 +1036,21 @@ async def fetch_sfa_team_and_member_analytics(
                 reverse=True,
             )
 
-            # Put `members_detail` FIRST after team header so every single member is guaranteed never truncated!
+            # Put exact `leader_name`, `discount_and_promo_summary` & `all_time_totals` FIRST so zero core fields ever truncate!
             focused_teams_detail.append(
                 {
                     "sale_team_name": tmeta["sale_team_name"],
                     "leader_name": tmeta["leader_name"],
                     "member_count": len(detailed_members),
                     "requested_month": requested_month,
-                    "support_members": tmeta["support_members"],
+                    "discount_and_promo_summary": discount_promo_by_tid.get(tid, {}),
                     "all_time_totals": ttot,
                     "members_detail": detailed_members,
+                    "support_members": tmeta["support_members"],
                     "monthly_totals": t_monthly_list,
                     "orders_by_status": pipe_by_tid.get(tid, []),
-                    "top_customers": cust_by_tid.get(tid, [])[:5],
-                    "top_products": prod_by_tid.get(tid, [])[:5],
+                    "top_customers": cust_by_tid.get(tid, [])[:top_n_cap],
+                    "top_products": prod_by_tid.get(tid, [])[:top_n_cap],
                 }
             )
 
