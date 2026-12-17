@@ -1097,7 +1097,7 @@ async def test_picare_custom_failover_priority_38_36_37_35_gemma():
     assert p36[1] == "gemini-3.7-flash"
     assert p36.index("gemini-3.1-flash-lite") < p36.index("gemma-4-31b-it")
 
-    # Compact enterprise snapshot stays strictly within budget (<= 17,000 chars for 4 huge payloads)
+    # Realtime DB payload stays strictly within bounded budget and NEVER emits broken mid-JSON truncation!
     huge_results = [
         EnterpriseToolExecution(
             tool_name=f"tool_{i}",
@@ -1110,7 +1110,8 @@ async def test_picare_custom_failover_priority_38_36_37_35_gemma():
         for i in range(4)
     ]
     snap = format_enterprise_snapshot(huge_results)
-    assert len(snap) <= 17_000
+    assert len(snap) <= 115_000
+    assert "...(truncated)" not in snap
     assert "\n  " not in snap  # compact JSON, no pretty-print whitespace bloat
 
 
