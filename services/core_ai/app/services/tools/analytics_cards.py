@@ -98,6 +98,18 @@ _ANALYTICAL_VISUAL_VERBS: tuple[str, ...] = (
     "canh bao bo sung",
     "cảnh báo tồn",
     "canh bao ton",
+    "lập kế hoạch nhập",
+    "lap ke hoach nhap",
+    "kế hoạch nhập hàng",
+    "ke hoach nhap hang",
+    "liệt kê các đơn",
+    "liet ke cac don",
+    "liệt kê đơn",
+    "liet ke don",
+    "tính doanh số",
+    "tinh doanh so",
+    "tính doanh thu",
+    "tinh doanh thu",
 )
 
 _QUANTITATIVE_METRIC_CUES: tuple[str, ...] = (
@@ -168,6 +180,12 @@ _QUANTITATIVE_METRIC_CUES: tuple[str, ...] = (
     "phòng ban",
     "phong ban",
     "headcount",
+    "nhập hàng",
+    "nhap hang",
+    "nhãn hàng",
+    "nhan hang",
+    "thương hiệu",
+    "thuong hieu",
 )
 
 _NON_VISUAL_SUPPRESSION_CUES: tuple[str, ...] = (
@@ -2424,6 +2442,412 @@ def _build_sfa_shipping_visuals(
     return kpi_grid, charts, sheets
 
 
+def _build_brand_drilldown_visuals(
+    message: str,
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build KPI grid, inline chart & multi-sheet Excel export for `brand_and_sfa_orders`."""
+    lowered = " ".join((message or "").strip().lower().split())
+    mode = str(payload.get("mode") or "")
+
+    if mode == "brand_360_and_orders":
+        brand = str(payload.get("brand") or "Nhãn hàng").strip()
+        safe_slug = re.sub(r"[^a-zA-Z0-9]+", "_", brand).strip("_")[:18] or "Brand"
+        kpi = payload.get("brand_kpi_summary") or {}
+        skus = (
+            payload.get("_export_all_skus")
+            or payload.get("sku_inventory_velocity_and_po_plan")
+            or []
+        )
+        all_orders = (
+            payload.get("_export_all_sfa_orders")
+            or payload.get("sfa_orders_list")
+            or []
+        )
+        oms_orders = payload.get("oms_orders_sample") or []
+
+        sfa_recog = _num(kpi.get("sfa_recognized_net_revenue_vnd"))
+        sfa_active = _num(kpi.get("sfa_active_brand_line_net_vnd"))
+        sfa_pipeline = _num(kpi.get("sfa_pipeline_unrecognized_vnd"))
+        sfa_returned = _num(kpi.get("sfa_brand_returned_vnd"))
+        sfa_active_orders = int(_num(kpi.get("sfa_active_orders")))
+        sfa_recog_orders = int(_num(kpi.get("sfa_recognized_orders")))
+        sfa_cancelled_orders = int(_num(kpi.get("sfa_cancelled_orders")))
+        sfa_paid = int(_num(kpi.get("sfa_paid_qty")))
+        sfa_gift = int(_num(kpi.get("sfa_gift_qty")))
+        sfa_outflow = int(_num(kpi.get("sfa_total_outflow_qty")))
+        oms_qty = int(_num(kpi.get("oms_total_qty")))
+        oms_gross = _num(kpi.get("oms_gross_revenue_vnd"))
+        wms_avail = _num(kpi.get("wms_sellable_available_qty"))
+        wms_reserved = _num(kpi.get("wms_reserved_qty"))
+        wms_sku_cnt = int(_num(kpi.get("wms_sku_count")))
+        urgent_po = list(kpi.get("urgent_po_skus") or [])
+
+        kpi_grid: dict[str, Any] = {
+            "kind": "kpi_grid",
+            "title": f"Tổng quan Nhãn hàng {brand} (SFA × OMS × WMS)",
+            "subtitle": "Truy vấn trực tiếp dữ liệu đơn hàng, doanh số & tồn kho theo từng SKU",
+            "source_system": "MULTI",
+            "metrics": [
+                {
+                    "id": "brand_sfa_recognized",
+                    "label": "Doanh thu ghi nhận SFA",
+                    "value_formatted": _fmt_vnd_compact(sfa_recog),
+                    "value_raw": sfa_recog,
+                    "delta_text": f"{sfa_recog_orders}/{sfa_active_orders} đơn đã chốt",
+                    "delta_direction": "up" if sfa_recog > 0 else "flat",
+                    "delta_tone": "positive" if sfa_recog > 0 else "neutral",
+                    "caption": f"Hàng trả: {_fmt_vnd_compact(sfa_returned)}",
+                },
+                {
+                    "id": "brand_sfa_active_value",
+                    "label": "Giá trị đơn bán SFA",
+                    "value_formatted": _fmt_vnd_compact(sfa_active),
+                    "value_raw": sfa_active,
+                    "delta_text": f"Chờ chốt: {_fmt_vnd_compact(sfa_pipeline)}",
+                    "delta_direction": "flat",
+                    "delta_tone": "neutral",
+                    "caption": f"{sfa_active_orders} đơn hiệu lực · {sfa_cancelled_orders} đơn hủy",
+                },
+                {
+                    "id": "brand_total_outflow",
+                    "label": "Tổng xuất (Bán + Tặng)",
+                    "value_formatted": f"{_fmt_vn_number(sfa_outflow)} SP",
+                    "value_raw": sfa_outflow,
+                    "delta_text": f"{_fmt_vn_number(sfa_paid)} bán + {_fmt_vn_number(sfa_gift)} tặng",
+                    "delta_direction": "flat",
+                    "delta_tone": "neutral",
+                    "caption": f"OMS: {_fmt_vn_number(oms_qty)} SP ({_fmt_vnd_compact(oms_gross)})",
+                },
+                {
+                    "id": "brand_wms_available",
+                    "label": "Tồn khả dụng WMS",
+                    "value_formatted": f"{_fmt_vn_number(wms_avail)} đv",
+                    "value_raw": wms_avail,
+                    "delta_text": (
+                        f"Cần nhập gấp: {len(urgent_po)} SKU"
+                        if urgent_po
+                        else "Đủ tồn an toàn"
+                    ),
+                    "delta_direction": "down" if urgent_po else "up",
+                    "delta_tone": "negative" if urgent_po else "positive",
+                    "caption": f"{wms_sku_cnt} SKU · Giữ chỗ: {_fmt_vn_number(wms_reserved)} đv",
+                },
+            ],
+        }
+
+        wants_po_chart = any(
+            k in lowered
+            for k in (
+                "nhập hàng",
+                "nhap hang",
+                "kế hoạch nhập",
+                "ke hoach nhap",
+                "đặt po",
+                "dat po",
+                "tồn kho",
+                "ton kho",
+                "tồn khả dụng",
+                "ton kha dung",
+                "dos",
+            )
+        )
+        charts: list[dict[str, Any]] = []
+        active_skus = [r for r in skus if r.get("po_priority") != "INACTIVE_NO_STOCK"]
+        if active_skus:
+            if wants_po_chart:
+                top_po = active_skus[:8]
+                charts.append(
+                    {
+                        "kind": "inline_chart",
+                        "chart_id": f"brand_po_stock_vs_outflow_{safe_slug.lower()}",
+                        "title": f"Tồn WMS vs Xuất 30N (Bán+Tặng) · {brand}",
+                        "subtitle": "Ưu tiên các mã sắp cạn tồn cần đặt PO trước",
+                        "chart_type": "horizontal_bar",
+                        "switchable_types": ["bar"],
+                        "unit": "SP",
+                        "value_format": "count",
+                        "source_system": "WMS",
+                        "labels": [str(r.get("sku_code") or "") for r in top_po],
+                        "datasets": [
+                            {
+                                "label": "Tồn khả dụng WMS",
+                                "data": [round(_num(r.get("sellable_available_qty")), 1) for r in top_po],
+                                "color": "#2563EB",
+                            },
+                            {
+                                "label": "Xuất 30N (bán+tặng)",
+                                "data": [
+                                    int(_num(r.get("sfa_recent_30d_outflow_qty")))
+                                    for r in top_po
+                                ],
+                                "color": "#F59E0B",
+                            },
+                        ],
+                        "footnote": "Xuất kho 30N bao gồm cả hàng bán tính tiền và hàng tặng khuyến mãi trên SFA.",
+                    }
+                )
+            else:
+                top_rev = sorted(
+                    active_skus,
+                    key=lambda r: -_num(r.get("sfa_active_net_vnd")),
+                )[:8]
+                if any(_num(r.get("sfa_active_net_vnd")) > 0 for r in top_rev):
+                    charts.append(
+                        {
+                            "kind": "inline_chart",
+                            "chart_id": f"brand_sfa_revenue_by_sku_{safe_slug.lower()}",
+                            "title": f"Doanh số SFA theo SKU · {brand}",
+                            "subtitle": "So sánh giá trị đơn bán hiệu lực & doanh thu đã ghi nhận (VND)",
+                            "chart_type": "horizontal_bar",
+                            "switchable_types": ["bar"],
+                            "unit": "VND",
+                            "value_format": "currency",
+                            "source_system": "SFA",
+                            "labels": [str(r.get("sku_code") or "") for r in top_rev],
+                            "datasets": [
+                                {
+                                    "label": "Giá trị đơn bán",
+                                    "data": [int(_num(r.get("sfa_active_net_vnd"))) for r in top_rev],
+                                    "color": "#2563EB",
+                                },
+                                {
+                                    "label": "DT đã ghi nhận",
+                                    "data": [int(_num(r.get("sfa_recognized_net_vnd"))) for r in top_rev],
+                                    "color": "#10B981",
+                                },
+                            ],
+                            "footnote": "Số liệu dòng sản phẩm thực tế không tính đơn đã hủy (CANCELLED).",
+                        }
+                    )
+
+        sheets: list[dict[str, Any]] = []
+        if active_skus:
+            sheets.append(
+                {
+                    "name": f"SKU_PO_{safe_slug}"[:31],
+                    "columns": [
+                        "Mã SKU",
+                        "Tên sản phẩm",
+                        "Tồn khả dụng WMS",
+                        "Kho Tổng",
+                        "Kho Online",
+                        "Kho Khách sỉ",
+                        "Giữ chỗ",
+                        "HSD sớm nhất",
+                        "SL bán SFA",
+                        "SL tặng SFA",
+                        "Xuất 30N (bán+tặng)",
+                        "Giá trị bán SFA (VND)",
+                        "DT ghi nhận SFA (VND)",
+                        "SL OMS",
+                        "DT OMS (VND)",
+                        "DOS (ngày)",
+                        "Mức ưu tiên PO",
+                        "Đề xuất nhập 60N",
+                    ],
+                    "rows": [
+                        [
+                            str(r.get("sku_code") or ""),
+                            str(r.get("product_name") or ""),
+                            round(_num(r.get("sellable_available_qty")), 1),
+                            round(_num(r.get("kho_tong_avail")), 1),
+                            round(_num(r.get("kho_online_avail")), 1),
+                            round(_num(r.get("kho_b2b_avail")), 1),
+                            round(_num(r.get("reserved_qty")), 1),
+                            str(r.get("earliest_expiry") or "—"),
+                            int(_num(r.get("sfa_paid_qty"))),
+                            int(_num(r.get("sfa_gift_qty"))),
+                            int(_num(r.get("sfa_recent_30d_outflow_qty"))),
+                            int(_num(r.get("sfa_active_net_vnd"))),
+                            int(_num(r.get("sfa_recognized_net_vnd"))),
+                            int(_num(r.get("oms_total_qty"))),
+                            int(_num(r.get("oms_gross_vnd"))),
+                            r.get("dos_days") if r.get("dos_days") is not None else "—",
+                            str(r.get("po_priority") or "OK"),
+                            int(_num(r.get("suggested_po_qty_60d"))),
+                        ]
+                        for r in active_skus
+                    ],
+                }
+            )
+        if all_orders:
+            sheets.append(
+                {
+                    "name": f"Don_SFA_{safe_slug}"[:31],
+                    "columns": [
+                        "Mã đơn SFA",
+                        "Ngày đặt",
+                        "Trạng thái",
+                        "Đã ghi nhận DT",
+                        "Khách hàng",
+                        "Team Sales",
+                        "SL bán",
+                        "SL tặng",
+                        f"Giá trị {brand} (VND)",
+                        "Tổng đơn (VND)",
+                        "Chi tiết SKU",
+                    ],
+                    "rows": [
+                        [
+                            str(o.get("id") or ""),
+                            str(o.get("date") or ""),
+                            str(o.get("st") or ""),
+                            "Đã chốt" if o.get("recog") else "Chưa chốt",
+                            str(o.get("cust") or ""),
+                            str(o.get("team") or ""),
+                            int(_num(o.get("paid_qty"))),
+                            int(_num(o.get("gift_qty"))),
+                            int(_num(o.get("brand_vnd"))),
+                            int(_num(o.get("order_vnd"))),
+                            str(o.get("skus") or ""),
+                        ]
+                        for o in all_orders
+                    ],
+                }
+            )
+        if oms_orders:
+            sheets.append(
+                {
+                    "name": f"Don_OMS_{safe_slug}"[:31],
+                    "columns": [
+                        "Mã đơn OMS",
+                        "Sàn",
+                        "Gian hàng",
+                        "Ngày bán",
+                        "Trạng thái",
+                        "SKU",
+                        "SL",
+                        "Doanh thu (VND)",
+                    ],
+                    "rows": [
+                        [
+                            str(o.get("order_id") or ""),
+                            str(o.get("platform") or ""),
+                            str(o.get("shop") or ""),
+                            str(o.get("date") or ""),
+                            str(o.get("status") or ""),
+                            str(o.get("sku") or ""),
+                            int(_num(o.get("qty"))),
+                            int(_num(o.get("gross_vnd"))),
+                        ]
+                        for o in oms_orders
+                    ],
+                }
+            )
+        return kpi_grid, charts, sheets
+
+    # Mode B: General SFA brand leaderboard & filtered orders
+    leaderboard = payload.get("sfa_brand_leaderboard") or []
+    recent_orders = payload.get("sfa_orders_list") or []
+    if not leaderboard:
+        return None, [], []
+
+    total_top_active = sum(_num(r.get("active_net_vnd")) for r in leaderboard)
+    total_top_recog = sum(_num(r.get("recognized_net_vnd")) for r in leaderboard)
+    top1 = leaderboard[0]
+    kpi_grid = {
+        "kind": "kpi_grid",
+        "title": "Xếp hạng Nhãn hàng B2B (SFA)",
+        "subtitle": f"Top {len(leaderboard)} nhãn hàng dẫn đầu theo giá trị đơn bán không hủy",
+        "source_system": "SFA",
+        "metrics": [
+            {
+                "id": "sfa_brands_top1",
+                "label": f"Dẫn đầu: {top1.get('brand')}",
+                "value_formatted": _fmt_vnd_compact(_num(top1.get("active_net_vnd"))),
+                "value_raw": _num(top1.get("active_net_vnd")),
+                "delta_text": f"{int(_num(top1.get('active_orders')))} đơn hiệu lực",
+                "delta_direction": "up",
+                "delta_tone": "positive",
+                "caption": f"Ghi nhận: {_fmt_vnd_compact(_num(top1.get('recognized_net_vnd')))}",
+            },
+            {
+                "id": "sfa_brands_total_active",
+                "label": f"Tổng Top {len(leaderboard)} nhãn",
+                "value_formatted": _fmt_vnd_compact(total_top_active),
+                "value_raw": total_top_active,
+                "delta_text": f"Đã chốt: {_fmt_vnd_compact(total_top_recog)}",
+                "delta_direction": "flat",
+                "delta_tone": "neutral",
+                "caption": "Dữ liệu đơn hàng SFA trực tiếp",
+            },
+        ],
+    }
+    top8 = leaderboard[:8]
+    charts = [
+        {
+            "kind": "inline_chart",
+            "chart_id": "sfa_brand_leaderboard_chart",
+            "title": "Top Nhãn hàng theo Doanh số SFA",
+            "subtitle": "Giá trị đơn bán không hủy & Doanh thu đã ghi nhận (VND)",
+            "chart_type": "horizontal_bar",
+            "switchable_types": ["bar"],
+            "unit": "VND",
+            "value_format": "currency",
+            "source_system": "SFA",
+            "labels": [str(r.get("brand") or "")[:20] for r in top8],
+            "datasets": [
+                {
+                    "label": "Giá trị đơn bán",
+                    "data": [int(_num(r.get("active_net_vnd"))) for r in top8],
+                    "color": "#2563EB",
+                },
+                {
+                    "label": "DT ghi nhận",
+                    "data": [int(_num(r.get("recognized_net_vnd"))) for r in top8],
+                    "color": "#10B981",
+                },
+            ],
+            "footnote": "Dữ liệu trực tiếp từ bảng order_detail & sale_tracking trên Picare SFA.",
+        }
+    ]
+    sheets = [
+        {
+            "name": "Top_Nhan_Hang_SFA",
+            "columns": [
+                "Nhãn hàng",
+                "Đơn hiệu lực",
+                "SL bán",
+                "SL tặng",
+                "Giá trị đơn bán (VND)",
+                "DT ghi nhận (VND)",
+            ],
+            "rows": [
+                [
+                    str(r.get("brand") or ""),
+                    int(_num(r.get("active_orders"))),
+                    int(_num(r.get("paid_qty"))),
+                    int(_num(r.get("gift_qty"))),
+                    int(_num(r.get("active_net_vnd"))),
+                    int(_num(r.get("recognized_net_vnd"))),
+                ]
+                for r in leaderboard
+            ],
+        }
+    ]
+    if recent_orders:
+        sheets.append(
+            {
+                "name": "Don_SFA_Gan_Nhat",
+                "columns": ["Mã đơn", "Ngày đặt", "Trạng thái", "Khách hàng", "Team", "Tổng đơn (VND)", "Nhãn hàng"],
+                "rows": [
+                    [
+                        str(o.get("id") or ""),
+                        str(o.get("date") or ""),
+                        str(o.get("st") or ""),
+                        str(o.get("cust") or ""),
+                        str(o.get("team") or ""),
+                        int(_num(o.get("order_vnd"))),
+                        str(o.get("brands") or ""),
+                    ]
+                    for o in recent_orders
+                ],
+            }
+        )
+    return kpi_grid, charts, sheets
+
+
 def build_enterprise_visual_bundle(
     *,
     message: str,
@@ -2464,6 +2888,19 @@ def build_enterprise_visual_bundle(
         (succeeded.get("sfa_wms_shipping") or {}).get("stuck_shipping_audit"), dict
     )
     if has_stuck_shipping_audit:
+        emit_charts = True
+
+    if (
+        not emit_charts
+        and "brand_and_sfa_orders" in succeeded
+        and should_emit_visual_charts(
+            message=message,
+            response_mode=response_mode,
+            has_entity_cards=False,
+            allow_visuals=allow_visuals,
+            decision_needs_charts=None,
+        )
+    ):
         emit_charts = True
 
     # If user neither needs visual charts/KPIs nor asked for a data export, emit ZERO clutter!
@@ -2653,6 +3090,59 @@ def build_enterprise_visual_bundle(
         )
         return _finalize(kpi_grid, charts, exports)
 
+    # Case 2b: Dynamic Brand 360° & SFA Order Drill-Down priority
+    if (
+        "brand_and_sfa_orders" in succeeded
+        and "wms_warehouse_stock" not in succeeded
+        and "cross_channel_supply_demand" not in succeeded
+    ):
+        brand_payload = succeeded["brand_and_sfa_orders"]
+        kpi_grid, charts, sheets = _build_brand_drilldown_visuals(message, brand_payload)
+        brand_name = str(brand_payload.get("brand") or "SFA").strip()
+        brand_slug = re.sub(r"[^a-zA-Z0-9]+", "_", brand_name).strip("_").lower()[:20] or "sfa"
+        is_single_brand = brand_payload.get("mode") == "brand_360_and_orders"
+        order_cnt_export = len(
+            brand_payload.get("_export_all_sfa_orders")
+            or brand_payload.get("sfa_orders_list")
+            or []
+        )
+        exports = (
+            [
+                _make_export_card(
+                    export_id=(
+                        f"picare_brand_drilldown_{brand_slug}"
+                        if is_single_brand
+                        else "picare_sfa_brands_leaderboard"
+                    ),
+                    title=(
+                        f"Báo cáo Đơn hàng, Doanh số & PO · {brand_name}"
+                        if is_single_brand
+                        else "Báo cáo Xếp hạng Nhãn hàng & Đơn hàng SFA"
+                    ),
+                    description=(
+                        f"Gồm {len(sheets)} bảng đầy đủ: SKU/Tồn WMS/PO & toàn bộ {order_cnt_export} đơn SFA thật."
+                        if is_single_brand
+                        else f"Gồm {len(sheets)} bảng xếp hạng nhãn hàng & danh sách đơn SFA gần nhất."
+                    ),
+                    filename_base=(
+                        f"picare_nhan_hang_{brand_slug}"
+                        if is_single_brand
+                        else "picare_top_nhan_hang_sfa"
+                    ),
+                    source_system="MULTI" if is_single_brand else "SFA",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        # Always include full Excel export for Brand/SFA order listing & PO planning when visuals are active
+        return AnalyticsVisualBundle(
+            kpi_grid=kpi_grid if emit_charts else None,
+            charts=charts[:2] if emit_charts else [],
+            exports=exports if (wants_export or (emit_charts and bool(exports))) else [],
+        )
+
     # Case 2: Stock, WMS & Cross-Channel Supply Chain priority
     if asks_stock and (
         "oms_catalog_and_stock" in succeeded
@@ -2797,6 +3287,27 @@ def build_enterprise_visual_bundle(
     # (e.g., short follow-up "vẽ biểu đồ đi" / "xuất file Excel đi") — NEVER dump unsolicited charts!
     if not explicit_chart and not wants_export:
         return AnalyticsVisualBundle()
+
+    if "brand_and_sfa_orders" in succeeded:
+        brand_payload = succeeded["brand_and_sfa_orders"]
+        kpi_grid, charts, sheets = _build_brand_drilldown_visuals(message, brand_payload)
+        brand_name = str(brand_payload.get("brand") or "SFA").strip()
+        brand_slug = re.sub(r"[^a-zA-Z0-9]+", "_", brand_name).strip("_").lower()[:20] or "sfa"
+        exports = (
+            [
+                _make_export_card(
+                    export_id=f"picare_brand_drilldown_{brand_slug}",
+                    title=f"Báo cáo Nhãn hàng & Đơn hàng SFA · {brand_name}",
+                    description=f"Gồm {len(sheets)} bảng chi tiết SKU, tồn kho WMS & danh sách đơn SFA.",
+                    filename_base=f"picare_nhan_hang_{brand_slug}",
+                    source_system="MULTI",
+                    sheets=sheets,
+                )
+            ]
+            if sheets
+            else []
+        )
+        return _finalize(kpi_grid, charts, exports)
 
     if "sfa_b2b_sales" in succeeded:
         kpi_grid, chart, sheets = _build_sfa_visuals(message, succeeded["sfa_b2b_sales"])

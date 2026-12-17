@@ -1966,12 +1966,23 @@ class ChatOrchestrator:
                     if entity_result.cards:
                         entity_cards_payload = entity_result.cards
 
+                    has_brand_drilldown_result = any(
+                        r.tool_name == "brand_and_sfa_orders" and r.status == "success" and r.data
+                        for r in db_tool_results
+                    )
+                    effective_allow_visuals = allow_visual_bundle or (
+                        has_brand_drilldown_result
+                        and not is_intro_turn
+                        and not is_empathy_turn
+                        and not has_dedicated_exec_cards
+                        and not doc_intent.requested
+                    )
                     visual_bundle = build_enterprise_visual_bundle(
                         message=payload.message,
                         tool_results=db_tool_results,
                         response_mode=response_mode,
                         has_entity_cards=bool(entity_cards_payload),
-                        allow_visuals=allow_visual_bundle,
+                        allow_visuals=effective_allow_visuals,
                         decision_needs_charts=decision_needs_charts_score,
                     )
                     if visual_bundle.kpi_grid is not None:
