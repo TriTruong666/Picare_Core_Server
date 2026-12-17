@@ -186,6 +186,11 @@ _QUANTITATIVE_METRIC_CUES: tuple[str, ...] = (
     "nhan hang",
     "thương hiệu",
     "thuong hieu",
+    "chiết khấu",
+    "chiet khau",
+    "khuyến mãi",
+    "khuyen mai",
+    "ctkm",
 )
 
 _NON_VISUAL_SUPPRESSION_CUES: tuple[str, ...] = (
@@ -856,8 +861,89 @@ def _build_sfa_focused_team_visuals(
             )
         return kpi_grid, chart, sheets
 
-    # 2+ focused teams -> direct team comparison chart
+    # 2+ focused teams -> direct team comparison chart (discount/promo rate OR sales)
+    lowered_msg = " ".join((message or "").strip().lower().split())
+    asks_discount_promo = any(
+        k in lowered_msg
+        for k in ("chiết khấu", "chiet khau", "khuyến mãi", "khuyen mai", "ctkm", "hàng tặng", "hang tang", "quà tặng", "qua tang")
+    )
     labels = [str(t.get("sale_team_name", "")) for t in focused_teams]
+    has_promo_stats = all(
+        isinstance(t.get("discount_and_promo_summary"), dict)
+        and int(_num((t.get("discount_and_promo_summary") or {}).get("active_orders"))) > 0
+        for t in focused_teams
+    )
+    if asks_discount_promo and has_promo_stats:
+        prod_disc_pcts = [
+            float((t.get("discount_and_promo_summary") or {}).get("product_discount_order_rate_pct") or 0)
+            for t in focused_teams
+        ]
+        gift_pcts = [
+            float((t.get("discount_and_promo_summary") or {}).get("gift_promo_order_rate_pct") or 0)
+            for t in focused_teams
+        ]
+        eff_promo_pcts = [
+            float((t.get("discount_and_promo_summary") or {}).get("effective_total_promo_rate_pct") or 0)
+            for t in focused_teams
+        ]
+        chart = {
+            "kind": "inline_chart",
+            "chart_id": "sfa_focused_teams_discount_promo",
+            "title": "So sánh Tỷ lệ Chiết khấu & Khuyến mãi theo Team SFA",
+            "subtitle": "Đơn vị: % · Đối soát trực tiếp từ đơn hàng SFA không hủy",
+            "chart_type": "bar",
+            "switchable_types": ["bar", "horizontal_bar"],
+            "unit": "%",
+            "value_format": "percent",
+            "source_system": "SFA",
+            "labels": labels,
+            "datasets": [
+                {"label": "% đơn có CK sản phẩm", "data": prod_disc_pcts, "color": "#2563EB"},
+                {"label": "% đơn có tặng hàng KM", "data": gift_pcts, "color": "#10B981"},
+                {"label": "% tổng ưu đãi / niêm yết", "data": eff_promo_pcts, "color": "#F59E0B"},
+            ],
+            "footnote": "Tỷ lệ tổng ưu đãi gồm chiết khấu sản phẩm, chiết khấu đơn và giá trị niêm yết hàng tặng KM.",
+        }
+        sheets.append(
+            {
+                "name": "So_Sanh_CK_KM_Team",
+                "columns": [
+                    "Team",
+                    "Leader",
+                    "Đơn hiệu lực",
+                    "Đơn có CK SP",
+                    "% đơn CK SP",
+                    "Đơn có tặng KM",
+                    "% đơn tặng KM",
+                    "% đơn có CK/KM",
+                    "CK sản phẩm (VNĐ)",
+                    "% CK SP / niêm yết",
+                    "Giá trị hàng tặng (VNĐ)",
+                    "Tổng ưu đãi (VNĐ)",
+                    "% tổng ưu đãi / niêm yết",
+                ],
+                "rows": [
+                    [
+                        str(t.get("sale_team_name") or ""),
+                        str(t.get("leader_name") or ""),
+                        int(_num((t.get("discount_and_promo_summary") or {}).get("active_orders"))),
+                        int(_num((t.get("discount_and_promo_summary") or {}).get("orders_with_product_discount"))),
+                        float((t.get("discount_and_promo_summary") or {}).get("product_discount_order_rate_pct") or 0),
+                        int(_num((t.get("discount_and_promo_summary") or {}).get("orders_with_gift_promo"))),
+                        float((t.get("discount_and_promo_summary") or {}).get("gift_promo_order_rate_pct") or 0),
+                        float((t.get("discount_and_promo_summary") or {}).get("any_promo_order_rate_pct") or 0),
+                        round(_num((t.get("discount_and_promo_summary") or {}).get("product_discount_vnd"))),
+                        float((t.get("discount_and_promo_summary") or {}).get("product_discount_value_rate_pct") or 0),
+                        round(_num((t.get("discount_and_promo_summary") or {}).get("gift_list_value_vnd"))),
+                        round(_num((t.get("discount_and_promo_summary") or {}).get("total_promo_benefit_vnd"))),
+                        float((t.get("discount_and_promo_summary") or {}).get("effective_total_promo_rate_pct") or 0),
+                    ]
+                    for t in focused_teams
+                ],
+            }
+        )
+        return None, chart, sheets
+
     net_data = [
         round(_num((t.get("all_time_totals") or {}).get("net_recognized_revenue_vnd")) / 1e6, 1)
         for t in focused_teams
@@ -2996,6 +3082,16 @@ def build_enterprise_visual_bundle(
             "chi thuy",
             "chị hằng",
             "chi hang",
+            "team cúc",
+            "team cuc",
+            "team diễm",
+            "team diem",
+            "team thúy",
+            "team thuy",
+            "chiết khấu",
+            "chiet khau",
+            "khuyến mãi",
+            "khuyen mai",
         )
     )
     asks_sfa = asks_explicit_sfa or any(
