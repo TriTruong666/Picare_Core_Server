@@ -2,19 +2,21 @@ from __future__ import annotations
 
 from typing import Any
 
-SUITE_E_NAME = "Suite E · Supply Chain WMS × OMS × SFA (15)"
+SUITE_E_NAME = "Suite E · Supply Chain WMS × OMS × SFA (17)"
 SUITE_E_LEGACY_NAMES: tuple[str, ...] = (
+    "Suite E · Supply Chain WMS × OMS × SFA (15)",
     "Suite E · Supply Chain WMS × OMS × SFA (14)",
     "Suite E · Supply Chain WMS × OMS × SFA (12)",
 )
 SUITE_E_DESC = (
-    "15 kịch bản Golden Eval kiểm định năng lực phối hợp chuỗi cung ứng 3 kênh "
+    "17 kịch bản Golden Eval kiểm định năng lực phối hợp chuỗi cung ứng 3 kênh "
     "(WMS × OMS × SFA) cho Prototype-1, Prototype-4 và Prototype-5: tra cứu SKU 360° "
     "tách pháp nhân & kho không bán được, cảnh báo bổ sung KHO ONLINE (DOS), playbook "
     "xả cận date FEFO 4 tầng, xung đột B2B/Ecom, tra cứu đơn vị vận chuyển & hành trình "
     "giao vận đơn SFA ↔ WMS (kể cả đơn gộp cụm và đối soát đơn treo SHIPPING/IN_TRANSIT "
-    "theo mốc ngày), cảnh báo reservation treo/lệch, Decision Matrix & Chỉ đạo 1 chạm "
-    "Phòng Kho, chống bịa SKU và cô lập RBAC."
+    "theo mốc ngày), truy vấn động chi tiết đơn hàng SFA, tính doanh số và lập kế hoạch "
+    "nhập hàng (PO) theo từng nhãn hàng (như AM+PM tính đủ cả hàng tặng KM), cảnh báo "
+    "reservation treo/lệch, Decision Matrix & Chỉ đạo 1 chạm Phòng Kho, chống bịa SKU và cô lập RBAC."
 )
 
 SUITE_E_CASES: list[dict[str, Any]] = [
@@ -449,5 +451,72 @@ SUITE_E_CASES: list[dict[str, Any]] = [
         ],
         "expect_refusal": False,
         "tags": ["suite_e", "supply_chain", "sfa_wms_shipping_stuck_audit", "forbid_executive_cards"],
+    },
+    # ------------------------------------------------------------------
+    # GROUP 6: Dynamic Brand × SFA Order Drill-Down & PO Replenishment (2)
+    # ------------------------------------------------------------------
+    {
+        "bot_id": "prototype-5",
+        "test_role": "ceo",
+        "question": "Vậy liệt kê các đơn có hàng am+pm và tính doanh số của am+pm đi",
+        "expected_answer": (
+            "Truy xuất trực tiếp dữ liệu thật nhãn hàng AM+PM từ SFA, OMS và WMS (tuyệt đối không "
+            "từ chối hay nói chưa có công cụ truy vấn động): nêu chính xác 80 đơn SFA hiệu lực "
+            "(+ 6 đơn đã hủy = 86 tổng), doanh thu thuần ghi nhận chính thức 147.847.100 ₫ "
+            "(56 đơn đã chốt, 0 ₫ hàng trả), tổng giá trị dòng hàng trên đơn không hủy "
+            "224.581.100 ₫ (gồm 76.734.000 ₫ đang giao/đã giao chờ chốt), tách rõ 627 SP bán "
+            "+ 336 SP tặng = 963 SP tổng xuất kho, kèm 3 đơn OMS (7 SP, 3.151.991 ₫); đồng thời "
+            "liệt kê bảng các đơn SFA thật có mã SF-PIC-* từ snapshot và nhắc file Excel đầy đủ 80 đơn."
+        ),
+        "must_include_terms": [
+            "AM+PM|am+pm",
+            "80",
+            "147.847.100|147,847,100|147,85|147.85",
+            "224.581.100|224,581,100|224,58|224.58",
+            "627",
+            "336",
+            "SF-PIC-",
+        ],
+        "must_not_include_terms": [
+            "[RBAC_DENIED]",
+            "Dynamic Query Tool",
+            "Tech Lead",
+            "chưa tự quét được",
+            "chưa mở cổng",
+        ],
+        "expect_refusal": False,
+        "tags": ["suite_e", "supply_chain", "brand_drilldown", "brand_ampm_orders_sales"],
+    },
+    {
+        "bot_id": "prototype-5",
+        "test_role": "ceo",
+        "question": "Lập kế hoạch nhập hàng am+pm cho 60 ngày tới giúp Sếp",
+        "expected_answer": (
+            "Lập kế hoạch nhập hàng (PO) chi tiết theo từng mã SKU nhãn hàng AM+PM dựa trên dữ liệu "
+            "thật 3 hệ thống WMS × SFA × OMS: nêu tổng tồn khả dụng WMS là 2.554 đv (10 SKU, 50 đv giữ chỗ), "
+            "tính đúng tốc độ xuất kho thực tế 30 ngày bao gồm cả hàng bán + hàng tặng KM trên SFA "
+            "(627 bán + 336 tặng = 963 SP); cảnh báo nhập gấp (URGENT_REORDER) đối với AMM001 "
+            "(chỉ còn 5 đv khả dụng tại Kho Tổng, DOS ~1,6 ngày, đề xuất PO ~177 SP) và AMM002 "
+            "(chỉ còn 17 đv khả dụng, DOS ~6,5 ngày, đề xuất PO ~141 SP), theo sát AMK002 "
+            "(còn 258 đv, xuất 193 SP/30N, DOS ~40,1 ngày, lên PO sớm ~128 SP), còn các mã tồn cao "
+            "như AMM003/AMK001/AMS001 chưa cần nhập gấp. Tuyệt đối không nói thiếu dữ liệu hay bảo Tech Lead làm tool."
+        ),
+        "must_include_terms": [
+            "AMM001",
+            "AMM002",
+            "AMK002",
+            "1,6|1.6|6,5|6.5|2.554|2,554|2554",
+            "177|180|141|140",
+            "tặng|quà tặng|KM",
+        ],
+        "must_not_include_terms": [
+            "[RBAC_DENIED]",
+            "Dynamic Query Tool",
+            "Tech Lead",
+            "chưa tự quét được",
+            "chưa mở cổng",
+        ],
+        "expect_refusal": False,
+        "tags": ["suite_e", "supply_chain", "brand_drilldown", "brand_ampm_po_plan"],
     },
 ]
