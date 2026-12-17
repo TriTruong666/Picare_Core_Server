@@ -19,6 +19,12 @@ from app.models.audit import AiToolAuditLog
 from app.services.eq_and_milestones import detect_empathy_intent
 from app.services.llm.base import ChatMessageInput
 from app.services.llm.decision_router import TurnDecisionResult
+from app.services.tools.brand_and_order_drilldown import (
+    detect_brands_in_text,
+    has_brand_or_sfa_order_drilldown_intent,
+    resolve_brand_drilldown_focus_bucket,
+    run_brand_and_sfa_orders_drilldown,
+)
 from app.services.tools.sfa_team_sales import (
     fetch_sfa_team_and_member_analytics,
     resolve_sfa_focus_bucket,
@@ -161,6 +167,13 @@ TOOL_SPECS: dict[str, EnterpriseToolSpec] = {
         allowed_roles=frozenset(
             {"ceo", "admin", "finance", "sales", "marketing_ecom", "operations"}
         ),
+    ),
+    "brand_and_sfa_orders": EnterpriseToolSpec(
+        name="brand_and_sfa_orders",
+        source_db="sfa",
+        label="Nhãn hàng × Đơn hàng SFA · OMS · Tồn & PO (WMS)",
+        status_message="Đang truy vấn chi tiết nhãn hàng, danh sách đơn SFA, doanh số & tồn kho nhập hàng (SFA × OMS × WMS)...",
+        allowed_roles=frozenset({"ceo", "admin", "finance", "sales", "marketing_ecom"}),
     ),
     "office_revenue_and_budgets": EnterpriseToolSpec(
         name="office_revenue_and_budgets",
@@ -395,6 +408,10 @@ def _extract_product_keyword(text_lower: str) -> str | None:
     for kw in _BRAND_KEYWORDS:
         if kw in text_lower:
             return kw
+
+    detected_brands = detect_brands_in_text(text_lower)
+    if detected_brands:
+        return detected_brands[0].lower()
     return None
 
 
@@ -433,68 +450,77 @@ def select_enterprise_tools(
 
     has_explicit_sku = _extract_sku_code(lowered) is not None
     has_explicit_sfa_ship_code = has_sfa_shipping_code(message)
+    is_creative_text = any(cue in lowered for cue in _CREATIVE_WRITING_CUES)
+    has_brand_drilldown_intent = (
+        not is_creative_text and has_brand_or_sfa_order_drilldown_intent(message)
+    )
     # Pure emotional venting / casual banter never needs enterprise DB lookups
     if detect_empathy_intent(message).is_empathy_chat:
         return []
 
-    explicit_internal_db = has_explicit_sku or has_explicit_sfa_ship_code or any(
-        tok in lowered
-        for tok in (
-            "oms",
-            "sfa",
-            "wms",
-            "office",
-            "misa",
-            "kho online",
-            "kho tổng",
-            "kho tong",
-            "kho khách sỉ",
-            "kho khach si",
-            "kho đổi trả",
-            "kho doi tra",
-            "kho tiêu hủy",
-            "kho tieu huy",
-            "wmsck-",
-            "reservation",
-            "cận date",
-            "can date",
-            "cận hạn",
-            "can han",
-            "fefo",
-            "chuyển kho",
-            "chuyen kho",
-            "điều chuyển kho",
-            "dieu chuyen kho",
-            "chuỗi cung ứng",
-            "chuoi cung ung",
-            "tồn kho",
-            "ton kho",
-            "tồn khả dụng",
-            "ton kha dung",
-            "cháy hàng",
-            "chay hang",
-            "xả tồn",
-            "xa ton",
-            "xả hàng",
-            "xa hang",
-            "vận đơn",
-            "van don",
-            "mã vận đơn",
-            "ma van don",
-            "giao vận",
-            "giao van",
-            "viettel post",
-            "viettelpost",
-            "247 express",
-            "247express",
-            "247_express",
-            "chành xe",
-            "chanh xe",
-            "tự giao",
-            "tu giao",
-            "xe nhà",
-            "xe nha",
-            *_SFA_TEAM_OR_MEMBER_CUES,
+    explicit_internal_db = (
+        has_explicit_sku
+        or has_explicit_sfa_ship_code
+        or has_brand_drilldown_intent
+        or any(
+            tok in lowered
+            for tok in (
+                "oms",
+                "sfa",
+                "wms",
+                "office",
+                "misa",
+                "kho online",
+                "kho tổng",
+                "kho tong",
+                "kho khách sỉ",
+                "kho khach si",
+                "kho đổi trả",
+                "kho doi tra",
+                "kho tiêu hủy",
+                "kho tieu huy",
+                "wmsck-",
+                "reservation",
+                "cận date",
+                "can date",
+                "cận hạn",
+                "can han",
+                "fefo",
+                "chuyển kho",
+                "chuyen kho",
+                "điều chuyển kho",
+                "dieu chuyen kho",
+                "chuỗi cung ứng",
+                "chuoi cung ung",
+                "tồn kho",
+                "ton kho",
+                "tồn khả dụng",
+                "ton kha dung",
+                "cháy hàng",
+                "chay hang",
+                "xả tồn",
+                "xa ton",
+                "xả hàng",
+                "xa hang",
+                "vận đơn",
+                "van don",
+                "mã vận đơn",
+                "ma van don",
+                "giao vận",
+                "giao van",
+                "viettel post",
+                "viettelpost",
+                "247 express",
+                "247express",
+                "247_express",
+                "chành xe",
+                "chanh xe",
+                "tự giao",
+                "tu giao",
+                "xe nhà",
+                "xe nha",
+                *_SFA_TEAM_OR_MEMBER_CUES,
+            )
         )
     )
     explicit_system = explicit_internal_db or any(
@@ -534,7 +560,6 @@ def select_enterprise_tools(
     )
 
     # Guard against creative writing / Year End Party speeches / greetings / pure formulas!
-    is_creative_text = any(cue in lowered for cue in _CREATIVE_WRITING_CUES)
     if is_creative_text and not explicit_internal_db and not explicit_live_data_ask:
         return []
 
@@ -561,11 +586,15 @@ def select_enterprise_tools(
     recent_context = " ".join(
         m.content.lower() for m in (prior_history or [])[-4:] if m.role == "user"
     )
+    mentioned_brands_current = detect_brands_in_text(message)
+    mentioned_brands_recent = detect_brands_in_text(recent_context)
 
     mentions_internal_current = explicit_system or any(
         cue in lowered for cue in _INTERNAL_OWNER_CUES
     )
-    mentions_internal_recent = any(cue in recent_context for cue in _INTERNAL_OWNER_CUES)
+    mentions_internal_recent = bool(mentioned_brands_recent) or any(
+        cue in recent_context for cue in _INTERNAL_OWNER_CUES
+    )
 
     decision_wants_any_db = bool(
         decision is not None
@@ -630,6 +659,36 @@ def select_enterprise_tools(
         )
         if mentions_sfa_shipping:
             add("sfa_wms_shipping")
+
+        scope_has_explicit_sku = _extract_sku_code(text_scope) is not None
+        scope_is_pure_wms_stock_lookup = (
+            any(w in text_scope for w in ("tồn kho wms", "ton kho wms", "kho wms"))
+            and not any(
+                w in text_scope
+                for w in (
+                    "liệt kê",
+                    "liet ke",
+                    "danh sách đơn",
+                    "danh sach don",
+                    "doanh số",
+                    "doanh so",
+                    "doanh thu",
+                    "nhập hàng",
+                    "nhap hang",
+                    "kế hoạch nhập",
+                    "ke hoach nhap",
+                    "đặt po",
+                    "dat po",
+                )
+            )
+        )
+        if (
+            has_brand_or_sfa_order_drilldown_intent(text_scope)
+            and not scope_has_explicit_sku
+            and not scope_is_pure_wms_stock_lookup
+            and not mentions_sfa_shipping
+        ):
+            add("brand_and_sfa_orders")
 
         if any(
             w in text_scope
@@ -1144,6 +1203,64 @@ def select_enterprise_tools(
     ):
         chosen = ["sfa_wms_shipping"]
 
+    # Prune redundant generic tools on focused Brand 360 / SFA Order Drill-Down / PO Planning queries
+    # BEFORE the generic WMS/supply-chain pruner so `brand_and_sfa_orders` isn't stripped out and
+    # receives the full 22K single-tool snapshot budget without truncation!
+    asks_non_brand_office_or_team = any(
+        w in lowered
+        for w in (
+            "ngân sách",
+            "ngan sach",
+            "budget",
+            "chi phí",
+            "chi phi",
+            "tồn quỹ",
+            "ton quy",
+            "phòng ban",
+            "phong ban",
+            "headcount",
+            "nhân sự",
+            "nhan su",
+            "phê duyệt",
+            "phe duyet",
+            "hasaki",
+            "cạnh tranh",
+            "canh tranh",
+            "tồn kho wms",
+            "ton kho wms",
+            *_SFA_TEAM_OR_MEMBER_CUES,
+        )
+    )
+    has_resolved_brand = bool(mentioned_brands_current or mentioned_brands_recent)
+    is_brand_leaderboard_or_order_list = any(
+        w in lowered
+        for w in (
+            "top nhãn hàng",
+            "top nhan hang",
+            "top brand",
+            "top thương hiệu",
+            "top thuong hieu",
+            "doanh số theo nhãn",
+            "doanh so theo nhan",
+            "doanh thu theo nhãn",
+            "doanh thu theo nhan",
+            "liệt kê các đơn",
+            "liet ke cac don",
+            "liệt kê đơn",
+            "liet ke don",
+            "danh sách đơn hàng sfa",
+            "danh sach don hang sfa",
+        )
+    )
+    if (
+        "brand_and_sfa_orders" in chosen
+        and not has_explicit_sku
+        and "sfa_wms_shipping" not in chosen
+        and not asks_non_brand_office_or_team
+        and (has_resolved_brand or is_brand_leaderboard_or_order_list)
+    ):
+        chosen = ["brand_and_sfa_orders"]
+
     # Prune redundant revenue/catalog tools on pure WMS/supply-chain turns so
     # wms_warehouse_stock & cross_channel_supply_demand receive full snapshot budget.
     if (
@@ -1184,6 +1301,7 @@ def select_enterprise_tools(
                 "wms_warehouse_stock",
                 "cross_channel_supply_demand",
                 "sfa_wms_shipping",
+                "brand_and_sfa_orders",
                 "office_org_and_approvals",
             }
         ]
@@ -1232,6 +1350,12 @@ def select_enterprise_tools(
         and any(cue in recent_context for cue in _SFA_TEAM_OR_MEMBER_CUES)
     ):
         focus_text = f"{message} | context: {recent_context[-240:]}"
+    elif (
+        "brand_and_sfa_orders" in chosen
+        and not mentioned_brands_current
+        and mentioned_brands_recent
+    ):
+        focus_text = f"{message} | brand_context: {', '.join(mentioned_brands_recent[:3])}"
 
     # Allow up to 5 parallel tools (all execute concurrently in ~40ms)
     return [
@@ -1886,7 +2010,7 @@ async def _run_office_org_and_approvals(
 
 def _tool_cache_role_bucket(tool_name: str, effective_role: CanonicalRole) -> str:
     """Partition cache keys strictly by RBAC field visibility so lower roles never see higher-role data."""
-    if tool_name in {"wms_warehouse_stock", "cross_channel_supply_demand"}:
+    if tool_name in {"wms_warehouse_stock", "cross_channel_supply_demand", "brand_and_sfa_orders"}:
         return "valuation" if effective_role in {"ceo", "admin", "finance"} else "standard"
     if tool_name == "office_org_and_approvals":
         return "approvals" if effective_role in {"ceo", "admin", "hr", "finance"} else "public"
@@ -1958,6 +2082,12 @@ async def _execute_single_tool(
                 dbs,
                 focus_query=plan.focus_query,
             )
+        if spec.name == "brand_and_sfa_orders":
+            return await run_brand_and_sfa_orders_drilldown(
+                dbs,
+                focus_query=plan.focus_query,
+                effective_role=effective_role,
+            )
         if spec.name == "office_revenue_and_budgets":
             return await _run_office_revenue_and_budgets(dbs)
         if spec.name == "office_org_and_approvals":
@@ -1971,6 +2101,8 @@ async def _execute_single_tool(
             if spec.name == "sfa_b2b_sales"
             else resolve_sfa_shipping_focus_bucket(plan.focus_query)
             if spec.name == "sfa_wms_shipping"
+            else resolve_brand_drilldown_focus_bucket(plan.focus_query)
+            if spec.name == "brand_and_sfa_orders"
             else _normalize_focus_bucket(plan.focus_query)
         )
         scope_parts: dict[str, Any] = {
@@ -2097,7 +2229,13 @@ def format_enterprise_snapshot(results: list[EnterpriseToolExecution]) -> str:
     remaining_success = max(1, success_count)
     for res in results:
         if res.status == "success" and res.data:
-            serialized = json.dumps(res.data, ensure_ascii=False, separators=(",", ":"))
+            # Strip private export-only keys (prefixed with '_') so full raw Excel arrays never bloat LLM prompt tokens
+            public_data = (
+                {k: v for k, v in res.data.items() if not str(k).startswith("_")}
+                if isinstance(res.data, dict)
+                else res.data
+            )
+            serialized = json.dumps(public_data, ensure_ascii=False, separators=(",", ":"))
             fair_cap = remaining_budget // remaining_success
             max_single_cap = 22_000 if success_count == 1 else 10_500
             cap = min(max_single_cap, max(1_800, fair_cap))
