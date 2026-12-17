@@ -74,12 +74,26 @@ def test_match_focused_teams_and_members_handles_vietnamese_accents_and_avoids_t
     assert tids2 == ["t-cuc"]
     assert mids2 == ["u-an"]
 
-    # Word "doanh thu" / "thuc thu" MUST NOT falsely match "Lê Thị Thu"!
+    # Word "doanh thu" / "thuc thu" / "khách hàng" MUST NOT falsely match "Lê Thị Thu" or "Team Chị Hằng"!
+    teams_with_hang = [
+        *teams,
+        {"sale_team_id": "t-hang", "sale_team_name": "Team Chị Hằng", "leader_name": "Trịnh Hằng"},
+    ]
     tids3, mids3, _ = match_focused_teams_and_members(
-        "doanh thu va thuc thu SFA thang 11", teams=teams, members_by_team=members_by_team
+        "doanh thu va thuc thu khach hang don hang SFA thang 11",
+        teams=teams_with_hang,
+        members_by_team={**members_by_team, "t-hang": []},
     )
     assert tids3 == []
     assert mids3 == []
+
+    # Explicit "team hằng" DOES match Team Chị Hằng!
+    tids_hang, _, _ = match_focused_teams_and_members(
+        "số bán team hằng tháng 11",
+        teams=teams_with_hang,
+        members_by_team={**members_by_team, "t-hang": []},
+    )
+    assert tids_hang == ["t-hang"]
 
     # Full name "Lê Thị Thu" DOES match!
     tids4, mids4, _ = match_focused_teams_and_members(
@@ -181,3 +195,99 @@ def test_analytics_cards_builds_focused_team_member_chart_and_kpi():
     assert "Team Chị Cúc" in bundle.kpi_grid["title"]
     assert len(bundle.charts) == 1
     assert bundle.charts[0]["labels"] == ["Trường An", "Lê Thị Thu", "Thu Cúc"]
+
+
+def test_multi_team_discount_promo_query_prunes_oms_matches_all_three_and_builds_chart():
+    q = "so sánh tỷ lệ sử dụng chiết khấu sản phẩm hoặc chương trình khuyến mãi của 3 team cúc; diễm; thúy"
+    # Even without the word "chị" or "SFA", must route ONLY to sfa_b2b_sales (no OMS truncation!)
+    plans = select_enterprise_tools(q)
+    assert [p.spec.name for p in plans] == ["sfa_b2b_sales"]
+
+    teams = [
+        {"sale_team_id": "t-cuc", "sale_team_name": "Team Chị Cúc", "leader_name": "Thu Cúc"},
+        {"sale_team_id": "t-diem", "sale_team_name": "Team Chị Diễm", "leader_name": "Lê Diễm"},
+        {"sale_team_id": "t-thuy", "sale_team_name": "Team Chị Thúy", "leader_name": "Thanh Thuý"},
+    ]
+    tids, _, _ = match_focused_teams_and_members(
+        q,
+        teams=teams,
+        members_by_team={"t-cuc": [], "t-diem": [], "t-thuy": []},
+    )
+    assert tids == ["t-cuc", "t-diem", "t-thuy"]
+
+    fake_multi = EnterpriseToolExecution(
+        tool_name="sfa_b2b_sales",
+        source_db="sfa",
+        label="SFA · Kinh doanh B2B & Đội Sales",
+        status="success",
+        latency_ms=48,
+        data={
+            "focused_teams_detail": [
+                {
+                    "sale_team_name": "Team Chị Cúc",
+                    "leader_name": "Thu Cúc",
+                    "discount_and_promo_summary": {
+                        "active_orders": 315,
+                        "orders_with_product_discount": 211,
+                        "product_discount_order_rate_pct": 67.0,
+                        "orders_with_gift_promo": 98,
+                        "gift_promo_order_rate_pct": 31.1,
+                        "any_promo_order_rate_pct": 84.8,
+                        "product_discount_vnd": 910_503_000,
+                        "product_discount_value_rate_pct": 28.2,
+                        "gift_list_value_vnd": 507_126_000,
+                        "total_promo_benefit_vnd": 1_417_629_000,
+                        "effective_total_promo_rate_pct": 38.0,
+                    },
+                },
+                {
+                    "sale_team_name": "Team Chị Diễm",
+                    "leader_name": "Lê Diễm",
+                    "discount_and_promo_summary": {
+                        "active_orders": 411,
+                        "orders_with_product_discount": 208,
+                        "product_discount_order_rate_pct": 50.6,
+                        "orders_with_gift_promo": 195,
+                        "gift_promo_order_rate_pct": 47.4,
+                        "any_promo_order_rate_pct": 73.0,
+                        "product_discount_vnd": 475_261_115,
+                        "product_discount_value_rate_pct": 23.4,
+                        "gift_list_value_vnd": 436_868_000,
+                        "total_promo_benefit_vnd": 912_129_115,
+                        "effective_total_promo_rate_pct": 37.0,
+                    },
+                },
+                {
+                    "sale_team_name": "Team Chị Thúy",
+                    "leader_name": "Thanh Thuý",
+                    "discount_and_promo_summary": {
+                        "active_orders": 266,
+                        "orders_with_product_discount": 142,
+                        "product_discount_order_rate_pct": 53.4,
+                        "orders_with_gift_promo": 194,
+                        "gift_promo_order_rate_pct": 72.9,
+                        "any_promo_order_rate_pct": 97.7,
+                        "product_discount_vnd": 175_432_600,
+                        "product_discount_value_rate_pct": 25.5,
+                        "gift_list_value_vnd": 231_444_600,
+                        "total_promo_benefit_vnd": 406_877_200,
+                        "effective_total_promo_rate_pct": 44.2,
+                    },
+                },
+            ],
+            "monthly_kpis": [],
+        },
+    )
+    bundle = build_enterprise_visual_bundle(
+        message=q,
+        tool_results=[fake_multi],
+        response_mode="analytical_report",
+        has_entity_cards=False,
+    )
+    assert len(bundle.charts) == 1
+    assert bundle.charts[0]["chart_id"] == "sfa_focused_teams_discount_promo"
+    assert bundle.charts[0]["labels"] == ["Team Chị Cúc", "Team Chị Diễm", "Team Chị Thúy"]
+    assert len(bundle.exports) == 1
+    assert bundle.exports[0]["sheets"][0]["name"] == "So_Sanh_CK_KM_Team"
+    leader_col = [row[1] for row in bundle.exports[0]["sheets"][0]["rows"]]
+    assert leader_col == ["Thu Cúc", "Lê Diễm", "Thanh Thuý"]
