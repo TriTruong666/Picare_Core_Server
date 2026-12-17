@@ -125,6 +125,11 @@ from app.services.tools.pinote_suite import (
     fetch_user_pinotes_snapshot,
     pinote_needs_ai_generation_first,
 )
+from app.services.tools.realtime_sql_agent import (
+    build_realtime_sql_function_declarations,
+    build_realtime_sql_schema_guide,
+    execute_realtime_sql_tool,
+)
 
 logger = get_logger("core_ai.orchestrator")
 
@@ -1628,6 +1633,97 @@ class ChatOrchestrator:
                     decision=decision_result,
                 )
             )
+            lowered_msg_for_rt = " ".join(payload.message.strip().lower().split())
+            wants_external_web = bool(
+                (decision_result.used_decision_api and decision_result.needs_web_search >= 0.55)
+                or any(
+                    w in lowered_msg_for_rt
+                    for w in (
+                        "watsons",
+                        "hasaki",
+                        "guardian",
+                        "đối thủ",
+                        "doi thu",
+                        "thị trường",
+                        "thi truong",
+                        "tin tức",
+                        "tin tuc",
+                        "nghị định",
+                        "nghi dinh",
+                        "thông tư",
+                        "thong tu",
+                        "bộ công thương",
+                        "bo cong thuong",
+                        "từ cấm livestream",
+                        "tu cam livestream",
+                        "chính sách sàn",
+                        "chinh sach san",
+                        "biểu phí sàn",
+                        "bieu phi san",
+                    )
+                )
+            )
+            has_explicit_rt_sql_cue = any(
+                w in lowered_msg_for_rt
+                for w in (
+                    "db realtime",
+                    "database realtime",
+                    "truy vấn trực tiếp",
+                    "truy van truc tiep",
+                    "truy vấn db",
+                    "truy van db",
+                    "chiết khấu",
+                    "chiet khau",
+                    "khuyến mãi",
+                    "khuyen mai",
+                    "ctkm",
+                    "sfa",
+                    "oms",
+                    "wms",
+                )
+            )
+            has_realtime_db_need = bool(
+                planned_tools
+                or finance_audit_intent.active
+                or has_explicit_rt_sql_cue
+                or (
+                    decision_result.used_decision_api
+                    and (
+                        decision_result.turn_intent == "internal_data_analytics"
+                        or max(
+                            decision_result.needs_sfa_db,
+                            decision_result.needs_oms_db,
+                            decision_result.needs_wms_db,
+                            decision_result.needs_office_finance_db,
+                            decision_result.needs_office_org_db,
+                        )
+                        >= 0.55
+                    )
+                )
+            )
+            enable_realtime_sql = bool(
+                self._external_dbs is not None
+                and effective_role != "intern"
+                and not is_intro_turn
+                and not is_empathy_turn
+                and not is_direct_office_action
+                and not is_pure_mobile_guide_turn
+                and not decision_result.is_creative_writing
+                and has_realtime_db_need
+                and not wants_external_web
+            )
+            if enable_realtime_sql:
+                enable_web_search = False
+            realtime_sql_decls = (
+                tuple(build_realtime_sql_function_declarations(effective_role))
+                if enable_realtime_sql
+                else ()
+            )
+            realtime_sql_guide = (
+                build_realtime_sql_schema_guide(effective_role)
+                if enable_realtime_sql and realtime_sql_decls
+                else ""
+            )
             doc_intent = detect_document_generation_intent(
                 "" if (is_intro_turn or is_empathy_turn) else payload.message
             )
@@ -2358,10 +2454,12 @@ class ChatOrchestrator:
                     or meeting_directive
                     or finance_audit_directive
                     or mobile_guide_directive
+                    or realtime_sql_guide
                 ):
                     combined_exec_directive = "\n\n".join(
                         p
                         for p in (
+                            realtime_sql_guide,
                             executive_directive,
                             finance_audit_directive,
                             pinote_directive,
@@ -2444,6 +2542,46 @@ class ChatOrchestrator:
                 # Stage 2 (0 AI DB connections held across the entire 10-35s LLM stream!)
                 exec_state = RouteExecutionResult(route=primary_route_snapshot)
 
+                async def _realtime_sql_executor(
+                    fn_name: str,
+                    fn_args: dict[str, Any],
+                ) -> dict[str, Any]:
+                    assert self._external_dbs is not None
+                    res = await execute_realtime_sql_tool(
+                        tool_name=fn_name,
+                        args=fn_args,
+                        dbs=self._external_dbs,
+                        effective_role=effective_role,
+                    )
+                    db_target = str(fn_args.get("database") or "sfa").lower()
+                    purpose_lbl = str(
+                        fn_args.get("purpose")
+                        or fn_args.get("table_name")
+                        or "Truy vấn DB realtime"
+                    )[:90]
+                    db_tool_results.append(
+                        EnterpriseToolExecution(
+                            tool_name=fn_name,
+                            source_db=db_target,
+                            label=f"DB Realtime ({db_target.upper()}) · {purpose_lbl}",
+                            status="success" if res.get("ok") else "error",
+                            latency_ms=int(res.get("latency_ms") or 0),
+                            summary=(
+                                f"{res.get('row_count', 0)} dòng realtime từ {db_target.upper()}"
+                                if res.get("ok") and fn_name == "query_realtime_db"
+                                else f"Schema bảng {res.get('table_name', '')} ({db_target.upper()})"
+                                if res.get("ok")
+                                else str(res.get("error") or "")[:180]
+                            ),
+                            error_message=(
+                                None if res.get("ok") else str(res.get("error") or "")[:240]
+                            ),
+                            cache_status="live",
+                            keyword=purpose_lbl[:64],
+                        )
+                    )
+                    return res
+
                 stream_iter = self._router.stream_chat_with_fallback(
                     db=None,
                     primary_route=primary_route_snapshot,
@@ -2458,6 +2596,13 @@ class ChatOrchestrator:
                     ),
                     include_thoughts=True,
                     execution_state=exec_state,
+                    function_declarations=realtime_sql_decls,
+                    tool_executor=(
+                        _realtime_sql_executor
+                        if realtime_sql_decls and self._external_dbs is not None
+                        else None
+                    ),
+                    max_tool_rounds=6,
                 )
 
                 # Use create_task + asyncio.wait (NEVER wait_for) so keepalives and live
@@ -2550,6 +2695,54 @@ class ChatOrchestrator:
                                     "message": chunk.fallback_notice,
                                 },
                             )
+
+                        if chunk.tool_event is not None:
+                            te = chunk.tool_event
+                            te_name = str(te.get("name") or "query_realtime_db")
+                            te_args = dict(te.get("args") or {})
+                            te_db = str(te_args.get("database") or "sfa").lower()
+                            te_purpose = str(
+                                te_args.get("purpose")
+                                or te_args.get("table_name")
+                                or "Truy vấn dữ liệu realtime"
+                            )[:90]
+                            te_label = f"DB Realtime ({te_db.upper()}) · {te_purpose}"
+                            if te.get("phase") == "call":
+                                yield format_sse_event(
+                                    "status",
+                                    {
+                                        "step": "tool",
+                                        "message": f"Đang truy vấn trực tiếp {te_db.upper()} realtime: {te_purpose}...",
+                                    },
+                                )
+                                yield format_sse_event(
+                                    "tool_call",
+                                    {
+                                        "tool_name": te_name,
+                                        "source_db": te_db,
+                                        "label": te_label,
+                                        "status": "running",
+                                    },
+                                )
+                            elif te.get("phase") == "result":
+                                te_res = dict(te.get("result") or {})
+                                yield format_sse_event(
+                                    "tool_result",
+                                    {
+                                        "tool_name": te_name,
+                                        "source_db": te_db,
+                                        "label": te_label,
+                                        "status": "done" if te_res.get("ok") else "error",
+                                        "latency_ms": int(te_res.get("latency_ms") or 0),
+                                        "summary": (
+                                            f"{te_res.get('row_count', 0)} dòng realtime từ {te_db.upper()}"
+                                            if te_res.get("ok") and te_name == "query_realtime_db"
+                                            else f"Schema {te_res.get('table_name', '')} ({te_db.upper()})"
+                                            if te_res.get("ok")
+                                            else str(te_res.get("error") or "")[:140]
+                                        ),
+                                    },
+                                )
 
                         if chunk.usage is not None:
                             latest_usage = chunk.usage

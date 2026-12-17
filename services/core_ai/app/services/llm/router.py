@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Any
 
 import httpx
 from redis.asyncio import Redis
@@ -26,6 +27,7 @@ from app.services.llm.base import (
     ProviderAllModelsExhaustedError,
     ProviderFatalError,
     ProviderRetryableError,
+    ToolExecutor,
 )
 from app.services.llm.decision_router import GeminiDecisionService
 from app.services.llm.gemini_provider import GeminiProvider
@@ -273,6 +275,9 @@ class ModelRouter:
         thinking_level_override: str | None = None,
         thinking_budget_override: int | None = None,
         include_thoughts: bool = False,
+        function_declarations: tuple[dict[str, Any], ...] = (),
+        tool_executor: ToolExecutor | None = None,
+        max_tool_rounds: int = 4,
     ) -> LlmGenerationConfig:
         params = dict(route.default_params or {})
         supports_thinking = bool(params.get("supports_thinking", True))
@@ -318,6 +323,11 @@ class ModelRouter:
             ),
             timeout_seconds=timeout_s,
             chunk_idle_timeout_seconds=chunk_idle_s,
+            function_declarations=(
+                function_declarations if route.provider == "google_genai" else ()
+            ),
+            tool_executor=tool_executor if route.provider == "google_genai" else None,
+            max_tool_rounds=max_tool_rounds,
         )
 
     async def stream_chat_with_fallback(
@@ -335,6 +345,9 @@ class ModelRouter:
         include_thoughts: bool = False,
         execution_state: RouteExecutionResult | None = None,
         candidates: list[tuple[AiModelRoute, bool]] | None = None,
+        function_declarations: tuple[dict[str, Any], ...] = (),
+        tool_executor: ToolExecutor | None = None,
+        max_tool_rounds: int = 4,
     ) -> AsyncIterator[LlmStreamChunk]:
         if require_local_only and primary_route.residency_policy != "local_only":
             raise ProviderFatalError(
@@ -391,6 +404,11 @@ class ModelRouter:
                 thinking_level_override=thinking_level_override,
                 thinking_budget_override=thinking_budget_override,
                 include_thoughts=include_thoughts and not midstream_continuation_attempted,
+                function_declarations=(
+                    () if midstream_continuation_attempted else function_declarations
+                ),
+                tool_executor=None if midstream_continuation_attempted else tool_executor,
+                max_tool_rounds=max_tool_rounds,
             )
             if execution_state is not None:
                 execution_state.route = route
