@@ -101,8 +101,8 @@ class Settings(BaseSettings):
     EXTERNAL_DB_POOL_SIZE: int = Field(default=4, ge=1, le=50)
     EXTERNAL_DB_MAX_OVERFLOW: int = Field(default=4, ge=0, le=50)
     EXTERNAL_DB_POOL_TIMEOUT_SECONDS: int = Field(default=8, ge=1, le=60)
-    EXTERNAL_DB_CACHE_FRESH_TTL_SECONDS: int = Field(default=45, ge=0, le=600)
-    EXTERNAL_DB_CACHE_STALE_TTL_SECONDS: int = Field(default=600, ge=0, le=3600)
+    EXTERNAL_DB_CACHE_FRESH_TTL_SECONDS: int = Field(default=0, ge=0, le=600)
+    EXTERNAL_DB_CACHE_STALE_TTL_SECONDS: int = Field(default=0, ge=0, le=3600)
 
     # Streaming Resilience, Heartbeat & Concurrency Bulkhead
     LLM_CHUNK_IDLE_TIMEOUT_SECONDS: float = Field(default=25.0, ge=5.0, le=120.0)
