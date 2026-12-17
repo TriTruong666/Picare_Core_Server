@@ -204,17 +204,26 @@ class S3Service {
     const etag = stagingKey ? result.CopyObjectResult?.ETag : result.ETag;
     const url = `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;
 
-    // 2. Resolve Folder
+    // 2. Resolve Folder (safe against concurrent findOrCreate race)
     let folderId = null;
     if (folder) {
-      const [folderRecord] = await S3Folder.findOrCreate({
-        where: { name: folder },
-        defaults: {
-          name: folder,
-          description: `Auto-created folder for ${folder}`,
-        },
-      });
-      folderId = folderRecord.folderId;
+      let folderRecord;
+      try {
+        [folderRecord] = await S3Folder.findOrCreate({
+          where: { name: folder },
+          defaults: {
+            name: folder,
+            description: `Auto-created folder for ${folder}`,
+          },
+        });
+      } catch (err) {
+        if (err?.name === "SequelizeUniqueConstraintError") {
+          folderRecord = await S3Folder.findOne({ where: { name: folder } });
+        } else {
+          throw err;
+        }
+      }
+      folderId = folderRecord?.folderId || null;
     }
 
     try {
@@ -437,14 +446,25 @@ class S3Service {
       "uploads";
     let folderId = null;
     if (derivedFolder) {
-      const [folderRecord] = await S3Folder.findOrCreate({
-        where: { name: derivedFolder },
-        defaults: {
-          name: derivedFolder,
-          description: `Auto-created folder for ${derivedFolder}`,
-        },
-      });
-      folderId = folderRecord.folderId;
+      let folderRecord;
+      try {
+        [folderRecord] = await S3Folder.findOrCreate({
+          where: { name: derivedFolder },
+          defaults: {
+            name: derivedFolder,
+            description: `Auto-created folder for ${derivedFolder}`,
+          },
+        });
+      } catch (err) {
+        if (err?.name === "SequelizeUniqueConstraintError") {
+          folderRecord = await S3Folder.findOne({
+            where: { name: derivedFolder },
+          });
+        } else {
+          throw err;
+        }
+      }
+      folderId = folderRecord?.folderId || null;
     }
 
     try {
