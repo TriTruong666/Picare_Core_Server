@@ -69,7 +69,15 @@ async def test_dual_auth_supports_bearer_cookie_and_service_token(api_client: As
     assert r_cookie.status_code == 200
     assert r_cookie.json()["data"]["user_id"] == "u-ceo-1"
     assert r_cookie.json()["data"]["canonical_role"] == "ceo"
-    assert r_cookie.json()["data"]["is_playground_admin"] is True
+    assert r_cookie.json()["data"]["is_playground_admin"] is False
+
+    r_admin_cookie = await api_client.get(
+        "/api/v1/auth/me",
+        headers={"Cookie": "token=mock:admin:u-admin-1"},
+    )
+    assert r_admin_cookie.status_code == 200
+    assert r_admin_cookie.json()["data"]["canonical_role"] == "admin"
+    assert r_admin_cookie.json()["data"]["is_playground_admin"] is True
 
     # 3. Internal X-Service-Token
     r_svc_bad = await api_client.get(
@@ -153,6 +161,29 @@ async def test_playground_role_simulation_security_guard(api_client: AsyncClient
     )
     assert r_intern.status_code == 403
     assert r_intern.json()["error"]["code"] == "ERR_AI_FORBIDDEN_PLAYGROUND"
+
+    # Non-admin (including CEO) cannot simulate roles or access admin playground routes
+    r_ceo_sim = await api_client.get(
+        "/api/v1/bots?simulate_role=intern&source_channel=hub_playground",
+        headers={"Cookie": "token=mock:ceo:u-ceo"},
+    )
+    assert r_ceo_sim.status_code == 403
+    assert r_ceo_sim.json()["error"]["code"] == "ERR_AI_FORBIDDEN_PLAYGROUND"
+
+    r_ceo_routes = await api_client.get(
+        "/api/v1/models/routes",
+        headers={"Cookie": "token=mock:ceo:u-ceo"},
+    )
+    assert r_ceo_routes.status_code == 403
+    assert r_ceo_routes.json()["error"]["code"] == "ERR_AI_FORBIDDEN_PLAYGROUND"
+
+    # Demo role is blocked from Hub AI Playground entirely
+    r_demo = await api_client.get(
+        "/api/v1/bots?source_channel=hub_playground",
+        headers={"Cookie": "token=mock:demo:u-demo"},
+    )
+    assert r_demo.status_code == 403
+    assert r_demo.json()["error"]["code"] == "ERR_AI_FORBIDDEN_PLAYGROUND"
 
     # Admin cannot simulate roles on mobile channel
     r_mobile = await api_client.get(
