@@ -464,6 +464,12 @@ async def list_conversations(
     principal: Principal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ):
+    if source_channel == "hub_playground" and principal.raw_role.strip().lower() == "demo":
+        raise ApiError(
+            "Tài khoản demo không có quyền truy cập AI Playground.",
+            status_code=403,
+            code="ERR_AI_FORBIDDEN_PLAYGROUND",
+        )
     stmt = select(ChatConversation).where(
         ChatConversation.user_id == principal.user_id,
         ChatConversation.archived_at.is_(None),

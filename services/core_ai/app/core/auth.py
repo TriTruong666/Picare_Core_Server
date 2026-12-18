@@ -28,7 +28,7 @@ CanonicalRole = Literal[
     "intern",
 ]
 
-PLAYGROUND_ADMIN_ROLES: frozenset[str] = frozenset({"admin", "ceo"})
+PLAYGROUND_ADMIN_ROLES: frozenset[str] = frozenset({"admin"})
 
 # Maps every raw role from Picare_Core_Server (role.enum.js) & Picare_Hub_Client (User.ts)
 _RAW_ROLE_TO_CANONICAL: dict[str, CanonicalRole] = {
@@ -369,7 +369,7 @@ def require_playground_admin(
 ) -> Principal:
     if not principal.is_playground_admin:
         raise ApiError(
-            "Chỉ quản trị viên hoặc CEO mới được phép truy cập AI Playground.",
+            "Chỉ quản trị viên (Admin) mới được phép truy cập khu vực quản trị AI Playground.",
             status_code=403,
             code="ERR_AI_FORBIDDEN_PLAYGROUND",
         )
@@ -382,6 +382,12 @@ def resolve_effective_role(
     simulated_role: str | None = None,
     source_channel: str = "mobile",
 ) -> CanonicalRole:
+    if source_channel == "hub_playground" and principal.raw_role.strip().lower() == "demo":
+        raise ApiError(
+            "Tài khoản demo không có quyền truy cập AI Playground.",
+            status_code=403,
+            code="ERR_AI_FORBIDDEN_PLAYGROUND",
+        )
     if simulated_role is None:
         return principal.canonical_role
     if source_channel != "hub_playground" or not principal.is_playground_admin:
